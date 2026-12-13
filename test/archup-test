@@ -1580,7 +1580,7 @@ _archup_mock_add_service leftover-manager spawner.service
 _archup_mock_add_service leftover-manager untracked.service
 ARCHUP_ACTIVE_UNITS=(spawner.service untracked.service)
 ARCHUP_EXITED_UNITS="spawner.service untracked.service"
-ARCHUP_UNIT_TASKS=([spawner.service]=2 [untracked.service]="[not set]")
+ARCHUP_UNIT_TASKS=(["spawner.service"]=2 ["untracked.service"]="[not set]")
 sysup_restart_upgraded_services leftover-manager >/dev/null 2>&1
 systemctl_commands=$(cat "$ARCHUP_SYSTEMCTL_LOG")
 _assert_contains "archup restart: an exited unit with leftover processes is restarted" \
@@ -2075,7 +2075,7 @@ _archup_mock_add_service manual-restart user@.service
 _archup_mock_add_service manual-restart gdm.service
 ARCHUP_ACTIVE_UNITS=(gdm.service user@1000.service)
 sysup_restart_upgraded_services manual-restart >/dev/null 2>&1
-ARCHUP_ACTIVE_SINCE[user@1000.service]=250
+ARCHUP_ACTIVE_SINCE["user@1000.service"]=250
 result=$(sysup_report_deferred_restarts 1 2>&1)
 _assert_contains "archup reminder: unrestarted unit is still reported" \
   "pre-upgrade code: gdm.service;" "$result"
@@ -2099,7 +2099,7 @@ _archup_mock_add_service merge-second user@.service
 _archup_mock_add_service merge-second gdm.service
 ARCHUP_ACTIVE_UNITS=(gdm.service user@1000.service)
 sysup_restart_upgraded_services merge-first >/dev/null 2>&1
-ARCHUP_ACTIVE_SINCE[gdm.service]=300
+ARCHUP_ACTIVE_SINCE["gdm.service"]=300
 sysup_restart_upgraded_services merge-second >/dev/null 2>&1
 _assert_eq "archup reminder: merges and refreshes deferred units" \
   $'boot-a\tgdm.service\t300\nboot-a\tuser@1000.service\t100' \
@@ -2152,13 +2152,13 @@ _archup_mock_reset
 ARCHUP_ACTIVE_UNITS=(gdm.service)
 mkdir -p "$SYSUP_STATE_DIR"
 printf '%s\n' $'boot-a\tgdm.service\t100' >"$ARCHUP_STATE_FILE"
-ARCHUP_UNIT_STATE[gdm.service]=reloading
+ARCHUP_UNIT_STATE["gdm.service"]=reloading
 result=$(sysup_report_deferred_restarts 1 2>&1)
 _assert_contains "archup reminder: reloading unit is still reported" \
   "pre-upgrade code: gdm.service;" "$result"
 _assert_eq "archup reminder: reloading unit is not pruned" \
   present "$(_path_state "$ARCHUP_STATE_FILE")"
-ARCHUP_UNIT_STATE[gdm.service]=failed
+ARCHUP_UNIT_STATE["gdm.service"]=failed
 sysup_report_deferred_restarts 1 >/dev/null 2>&1
 _assert_eq "archup reminder: failed unit is pruned" \
   absent "$(_path_state "$ARCHUP_STATE_FILE")"
@@ -2518,7 +2518,7 @@ _archup_mock_reset
 _archup_mock_add_package steady-pkg 1 ok 1.0
 _archup_mock_add_package old-dep 1 ok 1.0
 _archup_mock_add_service old-dep old-dep.service
-ARCHUP_PACKAGE_UPGRADE_VERSIONS[old-dep]=2.0
+ARCHUP_PACKAGE_UPGRADE_VERSIONS[old - dep]=2.0
 ARCHUP_ACTIVE_UNITS=(old-dep.service)
 ARCHUP_ORPHANS=(old-dep)
 set +e
