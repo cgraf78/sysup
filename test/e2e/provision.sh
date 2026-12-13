@@ -93,7 +93,7 @@ elif command -v pacman >/dev/null 2>&1; then
 elif command -v dnf >/dev/null 2>&1; then
   # The needs-restarting plugin lives in dnf5-plugins on dnf5 and in
   # dnf-plugins-core on dnf4.
-  if dnf --version 2>/dev/null | grep -q '^dnf5'; then
+  if dnf --version 2>/dev/null | grep '^dnf5' >/dev/null; then
     plugins=dnf5-plugins
   else
     plugins=dnf-plugins-core
