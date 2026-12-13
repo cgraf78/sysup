@@ -619,9 +619,9 @@
         ;;
     esac
     [[ $(sed -n '1p' "$update_identity") == 'cgraf78 checkout installer update transaction v1' &&
-    $(sed -n '2p' "$update_identity") == "$checkout_dir" &&
-    $(sed -n '3p' "$update_identity") == "$checkout_repo" &&
-    $(sed -n '4p' "$update_identity") == "$checkout_ref" ]]
+      $(sed -n '2p' "$update_identity") == "$checkout_dir" &&
+      $(sed -n '3p' "$update_identity") == "$checkout_repo" &&
+      $(sed -n '4p' "$update_identity") == "$checkout_ref" ]]
   }
 
   update_identity_matches() {
