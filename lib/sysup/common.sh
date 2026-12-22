@@ -650,16 +650,22 @@ sysup_cron_notices_file() {
 
 # Print the standing notices in notice file "$1" as sorted, unique
 # `kind<TAB>subject` keys. Standing notices (a pending reboot, a merge, a
-# deferred restart, a kept-back package) stay true night after night until
-# someone acts. A warning is not one: it always mails. Nor is
-# excluded-pending, which never mails.
+# deferred restart, a kept-back package, an excluded package with an
+# update pending) stay true night after night until someone acts, so
+# they persist in cron-notices: that file is both the mail-dedup
+# baseline and the standing state other consumers (monitoring) read
+# between runs. A warning is not standing: it always mails and never
+# persists. Excluded-pending persists but never mails by itself (see
+# sysup_cron_should_report): an excluded package with an update is the
+# expected state while the exclusion stands, yet how far behind it
+# falls is exactly what a standing consumer needs to see.
 sysup_cron_standing_notices() {
   local kind subject
 
   [[ -s "$1" ]] || return 0
   while IFS=$'\t' read -r kind subject; do
     case "$kind" in
-      warning | excluded-pending | "") ;;
+      warning | "") ;;
       *) printf '%s\t%s\n' "$kind" "$subject" ;;
     esac
   done <"$1" | LC_ALL=C sort -u
@@ -670,8 +676,10 @@ sysup_cron_standing_notices() {
 # previous run's standing-notice keys. Returns 0 to print. A failure, a
 # package change, or a warning always prints. Standing notices print only
 # when one is new since the previous run: otherwise a deliberately deferred
-# restart or a lingering .pacnew would mail the same report every night. A
-# missing or unreadable baseline is empty, so every standing notice is new.
+# restart or a lingering .pacnew would mail the same report every night.
+# Excluded-pending keys are standing state but never count as new for
+# mail, however recently they appeared. A missing or unreadable baseline
+# is empty, so every (mailing) standing notice is new.
 sysup_cron_should_report() {
   local status="$1" changed="$2" notices="$3" baseline="$4" kind key
   local current known=$'\n'
@@ -686,6 +694,8 @@ sysup_cron_should_report() {
   [[ -n "$current" ]] || return 1
   known+="$(cat -- "$baseline" 2>/dev/null)"$'\n'
   while IFS= read -r key; do
+    # Persisted standing state, but never a reason to mail.
+    [[ "$key" == excluded-pending$'\t'* ]] && continue
     [[ "$known" == *$'\n'"$key"$'\n'* ]] || return 0
   done <<<"$current"
   return 1
