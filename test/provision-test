@@ -189,4 +189,14 @@ FULL_STATUS=23
 # retry's existing contract normalizes exhausted attempts to failure status 1.
 run_arch 'full upgrade fails' 1
 
+# The openSUSE pubring path unit retriggers its service per rpmdb change;
+# provisioning must lift systemd's default start limit for it or a bulk
+# zypper transaction leaves both units failed (start-limit-hit) and the
+# end-to-end upgrade run fails on units that never actually errored.
+provision_source=$(cat "$ROOT/test/e2e/provision.sh")
+_assert_contains 'provision: lifts pubring service start limit' \
+  'create-import-pubring.service.d/sysup-e2e.conf' "$provision_source"
+_assert_contains 'provision: pubring drop-in disables the start limit' \
+  'StartLimitIntervalSec=0' "$provision_source"
+
 _test_summary
