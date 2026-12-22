@@ -606,6 +606,10 @@ _assert_eq "common notices: kinds are listed in order" \
 _assert_eq "common notices: standing keys leave out warnings, sorted and unique" \
   $'config-merge\t/etc/a.pacnew\nconfig-merge\t/etc/my app.pacnew\nconfig-merge\t/etc/x .pacnew\nreboot-required\t' \
   "$(sysup_cron_standing_notices "$notice_file")"
+sysup_notice excluded-pending 'kernel-pkg 6.1-1 -> 6.2-1'
+_assert_eq "common notices: excluded-pending is a standing key" \
+  $'config-merge\t/etc/a.pacnew\nconfig-merge\t/etc/my app.pacnew\nconfig-merge\t/etc/x .pacnew\nexcluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\nreboot-required\t' \
+  "$(sysup_cron_standing_notices "$notice_file")"
 set +e
 result=$(sysup_notice rebot-required 'typo' 2>&1)
 status=$?
@@ -798,12 +802,37 @@ _cron_reset
 COMMON_UPGRADE_NOTICES=(excluded-pending excluded-pending)
 _common_main --cron
 _assert_eq "common cron: excluded-pending notices alone stay silent" "" "$COMMON_RESULT"
+# Silent is not dropped: excluded-pending is standing state, persisted
+# in cron-notices for consumers between runs, deduplicated like every
+# other standing key.
+_assert_eq "common cron: excluded-pending persists as a standing notice" \
+  $'excluded-pending\tfake excluded-pending' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+# A new excluded subject is still not a reason to mail.
+COMMON_UPGRADE_NOTICES=('excluded-pending:kernel-pkg 6.1-1 -> 6.2-1')
+_common_main --cron
+_assert_eq "common cron: a new excluded-pending subject stays silent" \
+  "" "$COMMON_RESULT"
+_assert_eq "common cron: the new excluded-pending subject persists" \
+  $'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+# Warnings mail but never persist, even beside a standing notice.
+COMMON_UPGRADE_NOTICES=(excluded-pending warning)
+_common_main --cron
+_assert_contains "common cron: a warning beside excluded-pending prints" \
+  "upgrading system" "$COMMON_RESULT"
+_assert_eq "common cron: warnings never persist in cron-notices" \
+  $'excluded-pending\tfake excluded-pending' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
 
 _cron_reset
 COMMON_UPGRADE_NOTICES=(excluded-pending reboot-required)
 _common_main --cron
 _assert_contains "common cron: excluded-pending with another notice prints the log" \
   "upgrading system" "$COMMON_RESULT"
+_assert_eq "common cron: both standing kinds persist together" \
+  $'excluded-pending\tfake excluded-pending\nreboot-required\tfake reboot-required' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
 
 # Standing notices mail only when the set gains a key since the last run
 # that was not --check-only.

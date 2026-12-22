@@ -224,20 +224,25 @@ through `_sysup_cron`; with `--help` it prints help directly instead. In order:
 5. The buffer is printed only when the exit status is non-zero, the package
    snapshots differ, `SYSUP_EXTRA_UPGRADED_PACKAGES` is non-empty, a
    `warning` was recorded, or a standing notice is new
-   (`sysup_cron_should_report`). Standing notices are every other kind
-   except `excluded-pending`, keyed `kind<TAB>subject`; one is new when its
-   key is missing from `SYSUP_STATE_DIR/cron-notices`, the keys of the last
-   run that was not `--check-only` (missing or unreadable counts as empty).
-   A deliberately deferred restart or a lingering `.pacnew` therefore mails
+   (`sysup_cron_should_report`). Standing notices are every kind except
+   `warning`, keyed `kind<TAB>subject`; one is new when its key is missing
+   from `SYSUP_STATE_DIR/cron-notices`, the keys of the last run that was
+   not `--check-only` (missing or unreadable counts as empty). A
+   deliberately deferred restart or a lingering `.pacnew` therefore mails
    once, not every night, and mails again if it is resolved and comes back.
-   An excluded package with an update is the expected state while the
-   exclusion stands, so it never mails by itself.
+   `excluded-pending` is standing state -- it persists in `cron-notices`
+   like every other standing kind, so consumers between runs can see how
+   far behind an excluded package has fallen -- but it never counts as
+   new for mail: an excluded package with an update is the expected state
+   while the exclusion stands, so it never mails by itself. A `warning`
+   is the mirror image: it always mails and never persists.
 6. The log is kept as root-only `SYSUP_STATE_DIR/last-cron.log`, and
    `SYSUP_STATE_DIR/last-cron` holds `time=<epoch>`, `status=<n>`, and
    `changed=yes|no`. A run that is not `--check-only` and reached the checks
-   also replaces `SYSUP_STATE_DIR/cron-notices`. Each file is
-   replaced by a rename, and a failure to write one is a warning printed
-   outside the buffer.
+   also replaces `SYSUP_STATE_DIR/cron-notices` with its standing-notice
+   keys (every kind except `warning`, `excluded-pending` included). Each
+   file is replaced by a rename, and a failure to write one is a warning
+   printed outside the buffer.
 
 The exit status is the shared run's, unchanged.
 
