@@ -134,6 +134,17 @@ for unit in getty@.service serial-getty@.service console-getty.service \
   ln -sf /dev/null "/etc/systemd/system/$unit"
 done
 
+# openSUSE's create-import-pubring.path retriggers its service on every
+# rpmdb change, so one bulk zypper transaction starts it more times in a
+# second than systemd's default start limit (5 in 10s) allows. Every start
+# succeeds, then the refused one leaves both units failed and sysup rightly
+# reports them, failing the upgrade run for an upstream burst limit rather
+# than anything sysup did. Disable the limit for that unit in the test
+# container only; the unit still runs and a real failure still surfaces.
+install -d /etc/systemd/system/create-import-pubring.service.d
+printf '[Unit]\nStartLimitIntervalSec=0\n' \
+  >/etc/systemd/system/create-import-pubring.service.d/sysup-e2e.conf
+
 # A non-root operator, so the sudo path (including the credential keeper) runs
 # as it does on a workstation. NOPASSWD because CI has no one to type one.
 useradd --create-home --shell /bin/bash sysupci
