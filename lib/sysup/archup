@@ -680,14 +680,22 @@ report_pending_pacman_configs() {
 # Return 0 when a reboot is required, 1 when not, 2 when it cannot be told.
 # The modules root itself missing (a container, which runs the host's kernel)
 # says nothing about this host's kernel, so it is unknown rather than
-# "required".
+# "required". An empty root is the same signal: a kernel upgrade installs
+# the new release beside the old, so a root with no entries at all is a
+# sandbox hiding the tree (systemd ProtectKernelModules=yes, which cronie
+# 1.8.0 enables, mounts an empty inaccessible directory over
+# /usr/lib/modules for every cron job), not an upgraded kernel. Removing
+# the sole kernel with no replacement reads the same way; that narrow
+# false negative is the price of not crying reboot every cron run.
 archup_reboot_required() {
-  local release
+  local release entries
 
   release="$(archup_running_kernel_release 2>/dev/null)" || return 2
   [[ -n "$release" ]] || return 2
   [[ -d "$ARCHUP_MODULES_ROOT" ]] || return 2
   [[ -d "$ARCHUP_MODULES_ROOT/$release/kernel" ]] && return 1
+  entries="$(find "$ARCHUP_MODULES_ROOT" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 2
+  [[ -n "$entries" ]] || return 2
   return 0
 }
 
@@ -716,7 +724,7 @@ report_reboot_required() {
 
 sysup_backend_require() {
   sysup_require_family arch || return
-  sysup_need_cmds pacman pacman-conf file ldd sort
+  sysup_need_cmds pacman pacman-conf file find ldd sort
 }
 
 # Print pacman.conf's IgnorePkg entries, then each IgnoreGroup entry marked

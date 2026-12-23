@@ -897,6 +897,18 @@ _assert_contains "archup reboot: a missing modules root is reported as unknown" 
 _assert_not_contains "archup reboot: a missing modules root never claims a reboot" \
   "reboot required to complete" "$result"
 
+# A sandbox (systemd ProtectKernelModules=yes, as cronie 1.8.0 sets) mounts
+# an empty inaccessible directory over the modules root. That hides the tree;
+# it does not delete the running kernel's modules, so it is unknown, never a
+# reboot. A real kernel upgrade leaves the new release in the root.
+_archup_mock_reset
+rm -rf "${ARCHUP_MODULES_ROOT:?}"/*
+result=$(report_reboot_required 2>&1)
+_assert_contains "archup reboot: an empty modules root is reported as unknown" \
+  "could not determine whether a reboot is required" "$result"
+_assert_not_contains "archup reboot: an empty modules root never claims a reboot" \
+  "reboot required to complete" "$result"
+
 # The check is advisory in the full run: it never changes the exit status,
 # whether or not a reboot is pending, and it runs under --check-only too.
 for reboot_case in present missing; do
@@ -904,6 +916,7 @@ for reboot_case in present missing; do
     _archup_mock_reset
     _archup_mock_add_package steady-pkg 1 ok 1.0
     if [[ "$reboot_case" == missing ]]; then
+      mkdir -p "$ARCHUP_MODULES_ROOT/6.1.0-mock-arch1-1/kernel"
       rm -rf "${ARCHUP_MODULES_ROOT:?}/$ARCHUP_KERNEL_RELEASE"
       expected="reboot required to complete this upgrade"
     else
@@ -925,6 +938,7 @@ done
 # Advisory status must not mask a fatal check that ran before it.
 _archup_mock_reset
 _archup_mock_add_package broken-local 0 broken
+mkdir -p "$ARCHUP_MODULES_ROOT/6.1.0-mock-arch1-1/kernel"
 rm -rf "${ARCHUP_MODULES_ROOT:?}/$ARCHUP_KERNEL_RELEASE"
 set +e
 result=$(sysup_backend_checks 2>&1)
@@ -3075,6 +3089,7 @@ echo ""
 echo "=== archup: notices ==="
 
 _archup_mock_reset
+mkdir -p "$ARCHUP_MODULES_ROOT/6.1.0-mock-arch1-1/kernel"
 rm -rf "${ARCHUP_MODULES_ROOT:?}/$ARCHUP_KERNEL_RELEASE"
 ARCHUP_PACDIFF_OUTPUT="/etc/pacman.conf.pacnew"
 result=$(report_reboot_required 2>&1)
