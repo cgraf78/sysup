@@ -965,13 +965,13 @@ archup_excluded() {
   return 1
 }
 
-# Print "<name> <installed> -> <available>" for each excluded package the sync
+# Print "<name> <installed> -> <available>" for each package the sync
 # databases offer a newer version of. They were synced by this run's -Syu, so
 # no network access is needed. Like foreign_packages, pacman exits 1 both for
 # "nothing to upgrade" and on errors, so only an `error:` line marks failure.
 # pacman appends " [ignored]" to IgnorePkg entries, so a fifth field is
 # accepted; anything else unexpected fails rather than guessing.
-archup_excluded_pending() {
+archup_pending_updates() {
   local errors error_text output status=0 name old arrow new marker
 
   errors=$(mktemp) || return 2
@@ -987,7 +987,6 @@ archup_excluded_pending() {
     [[ -n "${name:-}" ]] || continue
     [[ "${arrow:-}" == '->' && -n "${new:-}" ]] || return 2
     [[ -z "${marker:-}" || "$marker" == '[ignored]' ]] || return 2
-    archup_excluded "$name" || continue
     printf '%s %s -> %s\n' "$name" "$old" "$new"
   done <<<"$output"
 }
@@ -996,22 +995,42 @@ archup_excluded_pending() {
 # never hides how far behind they fall. Each is an `excluded-pending` notice,
 # which --cron alone does not mail about: it is the expected state while the
 # exclusion stands. Advisory: a failed query is a warning.
+# Backend hook for the cron save-time live filter in common.sh.
+sysup_backend_pending_updates() {
+  archup_pending_updates
+}
+
 report_excluded_pending() {
-  local listing line
+  local listing line excluded=""
   local -a pending=()
 
-  ((${#ARCHUP_EXCLUDES[@]})) || return 0
-  if ! listing="$(archup_excluded_pending)"; then
+  # Query even with no exclusions on a manual run: it may have just
+  # resolved a package --cron recorded as excluded-pending, and the
+  # standing notice must clear now, not at the next cron run. Under
+  # --cron with no exclusions there is nothing to report or reconcile.
+  if ((_SYSUP_CRON)) && ((${#ARCHUP_EXCLUDES[@]} == 0)); then
+    return 0
+  fi
+  if ! listing="$(archup_pending_updates)"; then
+    # Leave any standing notices untouched: a failed query proves nothing.
     sysup_warn 'could not list pending updates for excluded packages'
     return 0
   fi
-  [[ -n "$listing" ]] || return 0
-  mapfile -t pending <<<"$listing"
-  sysup_log "excluded packages with pending updates (${#pending[@]})"
-  printf '  %s\n' "${pending[@]}"
-  for line in "${pending[@]}"; do
-    sysup_notice excluded-pending "$line"
-  done
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if archup_excluded "${line%% *}"; then
+      pending+=("$line")
+      excluded+="$line"$'\n'
+    fi
+  done <<<"$listing"
+  if ((${#pending[@]})); then
+    sysup_log "excluded packages with pending updates (${#pending[@]})"
+    printf '  %s\n' "${pending[@]}"
+    for line in "${pending[@]}"; do
+      sysup_notice excluded-pending "$line"
+    done
+  fi
+  ((_SYSUP_CRON)) || sysup_reconcile_excluded_pending "$listing" "$excluded"
 }
 
 # Run the upgrade, then the steps that judge it as a whole: build-user
