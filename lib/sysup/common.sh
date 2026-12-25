@@ -648,6 +648,62 @@ sysup_cron_notices_file() {
   printf '%s/cron-notices\n' "$SYSUP_STATE_DIR"
 }
 
+# Excluded-pending keys in the baseline when a --cron run started, so its
+# final save can merge a manual run's reconcile instead of overwriting it.
+_SYSUP_CRON_BASELINE_EXCLUDED=""
+_SYSUP_NOTICES_LOCK_FD=""
+_SYSUP_NOTICES_LOCK_PID=""
+_SYSUP_NOTICES_LOCK_IN=""
+
+# Take the standing-notices lock (nonblocking), serializing a manual
+# reconcile against a --cron save. The state directory is root-owned, so
+# an unprivileged manual run holds the lock through a root helper that
+# lives until its stdin closes. Returns 1 when another writer holds it.
+_sysup_notices_lock() {
+  local lock="$SYSUP_STATE_DIR/.cron-notices.lock" ready=""
+
+  # No flock (macOS): proceed unlocked rather than never reconciling;
+  # supported Arch hosts have util-linux flock.
+  sysup_run_as_root install -d -m 0755 "$SYSUP_STATE_DIR" 2>/dev/null || return 1
+  command -v flock >/dev/null 2>&1 || return 0
+  if { exec {_SYSUP_NOTICES_LOCK_FD}>>"$lock"; } 2>/dev/null; then
+    if flock -n "$_SYSUP_NOTICES_LOCK_FD"; then
+      return 0
+    fi
+    exec {_SYSUP_NOTICES_LOCK_FD}>&-
+    _SYSUP_NOTICES_LOCK_FD=""
+    return 1
+  fi
+  _SYSUP_NOTICES_LOCK_FD=""
+  # shellcheck disable=SC2093,SC2178,SC2128 # coproc name is an fd array; the
+  # exec-fd probe above is a different variable use shellcheck conflates.
+  coproc _SYSUP_NOTICES_LOCK_COPROC {
+    sysup_run_as_root flock -n "$lock" sh -c 'printf "ready\n"; cat >/dev/null'
+  }
+  _SYSUP_NOTICES_LOCK_PID="$_SYSUP_NOTICES_LOCK_COPROC_PID"
+  _SYSUP_NOTICES_LOCK_IN="${_SYSUP_NOTICES_LOCK_COPROC[1]}"
+  IFS= read -r -t 10 ready <&"${_SYSUP_NOTICES_LOCK_COPROC[0]}" || ready=""
+  if [[ "$ready" != ready ]]; then
+    _sysup_notices_unlock
+    return 1
+  fi
+}
+
+_sysup_notices_unlock() {
+  if [[ -n "$_SYSUP_NOTICES_LOCK_FD" ]]; then
+    flock -u "$_SYSUP_NOTICES_LOCK_FD" 2>/dev/null || true
+    exec {_SYSUP_NOTICES_LOCK_FD}>&-
+    _SYSUP_NOTICES_LOCK_FD=""
+  fi
+  if [[ -n "$_SYSUP_NOTICES_LOCK_PID" ]]; then
+exec {_SYSUP_NOTICES_LOCK_IN}>&-
+    _SYSUP_NOTICES_LOCK_IN=""
+    wait "$_SYSUP_NOTICES_LOCK_PID" 2>/dev/null || true
+    _SYSUP_NOTICES_LOCK_PID=""
+_SYSUP_NOTICES_LOCK_IN=""
+  fi
+}
+
 # Print the standing notices in notice file "$1" as sorted, unique
 # `kind<TAB>subject` keys. Standing notices (a pending reboot, a merge, a
 # deferred restart, a kept-back package, an excluded package with an
@@ -702,18 +758,175 @@ sysup_cron_should_report() {
 }
 
 # Replace the standing-notice baseline with notice file "$1"'s keys, by a
-# rename like the other --cron state.
+# rename like the other --cron state. Under the notices lock, merging any
+# excluded-pending delta a manual run reconciled while this cron run was
+# in flight: keys it removed stay removed, keys it added stay added, even
+# though this run's own query predates the manual run.
 _sysup_cron_save_notices() {
-  local notices="$1" baseline tmp
+  local notices="$1" baseline tmp key kind subject name tries=0
+  local -A cron_keys=() snapshot=() current=()
+  local -a final=()
 
   baseline="$(sysup_cron_notices_file)"
-  install -d -m 0755 -- "$SYSUP_STATE_DIR" || return
-  tmp="$(mktemp "$SYSUP_STATE_DIR/.cron-notices.XXXXXX")" || return
-  if ! { sysup_cron_standing_notices "$notices" >"$tmp" &&
-    chmod -- 0644 "$tmp" && mv -f -- "$tmp" "$baseline"; }; then
+  while ! _sysup_notices_lock; do
+    tries=$((tries + 1))
+    ((tries < 100)) || return 1
+    sleep 0.1
+  done
+  while IFS= read -r key; do
+    [[ -n "$key" ]] && cron_keys["$key"]=1
+  done < <(sysup_cron_standing_notices "$notices")
+  while IFS= read -r key; do
+    [[ -n "$key" ]] && snapshot["$key"]=1
+  done <<<"$_SYSUP_CRON_BASELINE_EXCLUDED"
+  if [[ -f "$baseline" && -r "$baseline" ]]; then
+    while IFS=$'\t' read -r kind subject || [[ -n "${kind:-}" ]]; do
+      [[ "$kind" == excluded-pending ]] && current["$kind"$'\t'"$subject"]=1
+    done <"$baseline"
+  fi
+  # Package-level delta: a manual update of a package replaces cron's
+  # line for it, and a manual removal drops cron's line for it.
+  local -A snapshot_pkg=() current_pkg=()
+  for key in "${!snapshot[@]}"; do
+    subject="${key#*$'\t'}"
+    snapshot_pkg["${subject%% *}"]="$key"
+  done
+  for key in "${!current[@]}"; do
+    subject="${key#*$'\t'}"
+    current_pkg["${subject%% *}"]="$key"
+  done
+  for name in "${!snapshot_pkg[@]}"; do
+    key="${snapshot_pkg[$name]}"
+    if [[ -z "${current_pkg[$name]:-}" ]]; then
+      unset 'cron_keys[$key]'
+    elif [[ "${current_pkg[$name]}" != "$key" ]]; then
+      unset 'cron_keys[$key]'
+      cron_keys["${current_pkg[$name]}"]=1
+    fi
+  done
+  for name in "${!current_pkg[@]}"; do
+    [[ -n "${snapshot_pkg[$name]:-}" ]] || cron_keys["${current_pkg[$name]}"]=1
+  done
+  # Save-time live filter: a package resolved after this run's query (by
+  # a manual run that had no baseline key to remove) must not be recorded
+  # stale. Backends that can list pending updates provide the hook; a
+  # failed query leaves the merged set untouched.
+  if declare -F sysup_backend_pending_updates >/dev/null; then
+    local listing line
+    local -A live=()
+    if listing="$(sysup_backend_pending_updates 2>/dev/null)"; then
+      while IFS= read -r line; do
+        [[ -n "$line" ]] && live["${line%% *}"]="$line"
+      done <<<"$listing"
+      for key in "${!cron_keys[@]}"; do
+        [[ "$key" == excluded-pending$'\t'* ]] || continue
+        subject="${key#*$'\t'}"
+        name="${subject%% *}"
+        unset 'cron_keys[$key]'
+        [[ -n "${live[$name]:-}" ]] &&
+          cron_keys["excluded-pending"$'\t'"${live[$name]}"]=1
+      done
+    fi
+  fi
+  for key in "${!cron_keys[@]}"; do
+    final+=("$key")
+  done
+  tmp="$(mktemp)" || { _sysup_notices_unlock; return 1; }
+  if ((${#final[@]})); then
+    printf '%s\n' "${final[@]}" | LC_ALL=C sort -u >"$tmp"
+  else
+    : >"$tmp"
+  fi
+  if ! { sysup_run_as_root install -m 0644 "$tmp" "$baseline.new" &&
+    sysup_run_as_root mv -f "$baseline.new" "$baseline"; }; then
     rm -f -- "$tmp"
+    _sysup_notices_unlock
     return 1
   fi
+  rm -f -- "$tmp"
+  _sysup_notices_unlock
+}
+
+# Reconcile only the excluded-pending keys in the standing-notice file
+# against live pending updates ("$1": "<name> <installed> -> <available>"
+# lines for every pending package, "$2": the subset excluded by this run).
+# A manual mutating run can resolve (or create) an excluded-pending state
+# that --cron recorded, so waiting for the next cron run leaves monitoring
+# reading stale state for up to a day. Other standing notices are preserved
+# verbatim: a manual run does not re-judge them. Existing excluded keys are
+# pruned when no longer pending and updated when still pending; this run's
+# exclusions are added. Cron runs do not call this: they replace the whole
+# baseline from their own notices (merging this delta at save time).
+# Advisory: failure warns, never fails the run. An unreadable baseline is
+# never overwritten, and an unchanged result is not rewritten.
+sysup_reconcile_excluded_pending() {
+  local pending_listing="$1" excluded_listing="$2" baseline tmp kind subject name line
+  local existing="" updated=""
+  local -A live=()
+  local -a kept=()
+
+  baseline="$(sysup_cron_notices_file)"
+  # Nothing recorded and nothing to add: do not create state (or prompt
+  # for sudo) on a host --cron has never run on.
+  [[ -e "$baseline" || -n "$excluded_listing" ]] || return 0
+  if [[ -e "$baseline" && ( ! -f "$baseline" || ! -r "$baseline" ) ]]; then
+    sysup_warn 'could not reconcile excluded-pending notices'
+    return 0
+  fi
+  if ! _sysup_notices_lock; then
+    sysup_warn 'could not reconcile excluded-pending notices'
+    return 0
+  fi
+  # Re-read under the lock; it may have changed since the checks above.
+  if [[ -e "$baseline" ]]; then
+    if [[ ! -f "$baseline" || ! -r "$baseline" ]]; then
+      _sysup_notices_unlock
+      sysup_warn 'could not reconcile excluded-pending notices'
+      return 0
+    fi
+    existing="$(cat -- "$baseline")" || {
+      _sysup_notices_unlock
+      sysup_warn 'could not reconcile excluded-pending notices'
+      return 0
+    }
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && live["${line%% *}"]="$line"
+  done <<<"$pending_listing"
+  while IFS=$'\t' read -r kind subject || [[ -n "${kind:-}" ]]; do
+    if [[ "$kind" == excluded-pending ]]; then
+      name="${subject%% *}"
+      [[ -n "${live[$name]:-}" ]] && kept+=("excluded-pending"$'\t'"${live[$name]}")
+    elif [[ -n "$kind" ]]; then
+      kept+=("$kind"$'\t'"$subject")
+    fi
+  done <<<"$existing"
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && kept+=("excluded-pending"$'\t'"$line")
+  done <<<"$excluded_listing"
+  if ((${#kept[@]})); then
+    updated="$(printf '%s\n' "${kept[@]}" | LC_ALL=C sort -u)"
+  fi
+  if [[ "$updated" == "$existing" ]]; then
+    _sysup_notices_unlock
+    return 0
+  fi
+  tmp="$(mktemp)" || {
+    _sysup_notices_unlock
+    sysup_warn 'could not reconcile excluded-pending notices'
+    return 0
+  }
+  if [[ -n "$updated" ]]; then
+    printf '%s\n' "$updated" >"$tmp"
+  else
+    : >"$tmp"
+  fi
+  if ! { sysup_run_as_root install -m 0644 "$tmp" "$baseline.new" &&
+    sysup_run_as_root mv -f "$baseline.new" "$baseline"; }; then
+    sysup_warn 'could not reconcile excluded-pending notices'
+  fi
+  rm -f -- "$tmp"
+  _sysup_notices_unlock
 }
 
 # Keep the last --cron log and a machine-readable status beside the deferred-
@@ -778,6 +991,10 @@ _sysup_cron() {
   _SYSUP_PACKAGES_CHANGED=0
   _SYSUP_MUTATING_RUN=0
   SYSUP_EXTRA_UPGRADED_PACKAGES=()
+  _SYSUP_CRON_BASELINE_EXCLUDED="$(
+    sysup_cron_standing_notices "$(sysup_cron_notices_file)" |
+      grep $'^excluded-pending\t' || true
+  )"
   _SYSUP_CRON=1
   _SYSUP_NOTICE_FILE="$notices"
   # stdin from /dev/null: nothing can prompt under cron, and a package

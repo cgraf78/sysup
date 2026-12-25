@@ -2800,6 +2800,96 @@ result=$(sysup_backend_upgrade 2>&1)
 _assert_contains "archup exclude: an unrecognized listing is a warning, not a guess" \
   "could not list pending updates for excluded packages" "$result"
 
+# A manual mutating run reconciles cron's standing excluded-pending
+# notices against live pending updates: resolved packages clear at once
+# (not at the next cron run), still-pending ones update, other standing
+# notices are preserved verbatim.
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+mkdir -p "$SYSUP_STATE_DIR"
+printf 'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\nexcluded-pending\tgpu-driver 550-1 -> 555-1\nreboot-required\tkernel-pkg\n' \
+  >"$SYSUP_STATE_DIR/cron-notices"
+ARCHUP_PENDING_UPDATES='gpu-driver 554-1 -> 556-1'
+result=$(sysup_backend_upgrade 2>&1)
+_assert_eq "archup reconcile: manual run clears resolved, updates pending, preserves others" \
+  $'excluded-pending\tgpu-driver 554-1 -> 556-1\nreboot-required\tkernel-pkg' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+
+# A manual run's own exclusions are recorded even with no prior baseline.
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+ARCHUP_PENDING_UPDATES='kernel-pkg 6.1-1 -> 6.2-1'
+sysup_backend_exclude kernel-pkg
+result=$(sysup_backend_upgrade 2>&1)
+_assert_eq "archup reconcile: manual exclusion creates the standing notice" \
+  $'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+
+# No baseline and nothing excluded: manual runs create no state.
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+ARCHUP_PENDING_UPDATES='other-lib 1.0-1 -> 1.1-1 [ignored]'
+result=$(sysup_backend_upgrade 2>&1)
+_assert_eq "archup reconcile: no baseline and no exclusion creates nothing" \
+  "absent" "$([[ -e "$SYSUP_STATE_DIR/cron-notices" ]] && echo present || echo absent)"
+
+# A failed pending query leaves standing notices untouched.
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+mkdir -p "$SYSUP_STATE_DIR"
+printf 'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\n' >"$SYSUP_STATE_DIR/cron-notices"
+ARCHUP_PENDING_STATUS=1
+result=$(sysup_backend_upgrade 2>&1)
+_assert_eq "archup reconcile: failed query preserves standing notices" \
+  $'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+_assert_contains "archup reconcile: failed query warns" \
+  "could not list pending updates for excluded packages" "$result"
+
+# Cron runs never reconcile in place; they replace the whole baseline.
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+mkdir -p "$SYSUP_STATE_DIR"
+printf 'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\n' >"$SYSUP_STATE_DIR/cron-notices"
+_SYSUP_CRON=1
+result=$(sysup_backend_upgrade 2>&1)
+_assert_eq "archup reconcile: cron run leaves the baseline to the cron driver" \
+  $'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+
+# An unreadable baseline is never overwritten: preserved notices would
+# be silently lost. (Root reads regardless, so only unprivileged.)
+if ((EUID != 0)); then
+  _archup_mock_reset
+  _archup_mock_add_package steady-pkg 1 ok 1.0
+  mkdir -p "$SYSUP_STATE_DIR"
+  printf 'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\nreboot-required\tkernel-pkg\n' \
+    >"$SYSUP_STATE_DIR/cron-notices"
+  chmod 000 "$SYSUP_STATE_DIR/cron-notices"
+  result=$(sysup_backend_upgrade 2>&1)
+  chmod 644 "$SYSUP_STATE_DIR/cron-notices"
+  _assert_eq "archup reconcile: unreadable baseline is preserved" \
+    $'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\nreboot-required\tkernel-pkg' \
+    "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+  _assert_contains "archup reconcile: unreadable baseline warns" \
+    "could not reconcile excluded-pending notices" "$result"
+fi
+
+# A cron save merges a manual reconcile that landed mid-run: removed
+# excluded keys stay removed, added keys stay added.
+_archup_mock_reset
+mkdir -p "$SYSUP_STATE_DIR"
+printf 'excluded-pending\tgpu-driver 554-1 -> 556-1\n' >"$SYSUP_STATE_DIR/cron-notices"
+_SYSUP_CRON_BASELINE_EXCLUDED=$'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1'
+ARCHUP_PENDING_UPDATES='gpu-driver 554-1 -> 556-1'
+printf 'excluded-pending\tkernel-pkg 6.1-1 -> 6.2-1\nreboot-required\tkernel-pkg\n' \
+  >"$ARCHUP_MOCK_ROOT/cron-run-notices"
+_sysup_cron_save_notices "$ARCHUP_MOCK_ROOT/cron-run-notices"
+_assert_eq "archup reconcile: cron save merges manual delta" \
+  $'excluded-pending\tgpu-driver 554-1 -> 556-1\nreboot-required\tkernel-pkg' \
+  "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+_SYSUP_CRON_BASELINE_EXCLUDED=""
+
 echo ""
 echo "=== archup: failed install hooks ==="
 
