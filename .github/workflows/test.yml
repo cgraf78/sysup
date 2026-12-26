@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@e63932a92b055bb3cd179deed2acc9ea597c2cc2
     with:
       # The dispatcher must survive macOS Bash 3.2, while the Linux backends
       # exercise package and service policy under several userlands. Keep the
@@ -25,6 +25,7 @@ jobs:
       matrix-set: full
       profiles: base
       shellcheck-inventory-path: .github/shellcheck-files.txt
+      checkrun: true
       # Exercise relative fixture entry points with a caller's CDPATH set.
       test-command: CDPATH=. SYSUP_SKIP_SHELLCHECK=1 test/run
 
@@ -140,4 +141,4 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@e63932a92b055bb3cd179deed2acc9ea597c2cc2
