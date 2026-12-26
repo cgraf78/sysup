@@ -696,11 +696,11 @@ _sysup_notices_unlock() {
     _SYSUP_NOTICES_LOCK_FD=""
   fi
   if [[ -n "$_SYSUP_NOTICES_LOCK_PID" ]]; then
-exec {_SYSUP_NOTICES_LOCK_IN}>&-
+    exec {_SYSUP_NOTICES_LOCK_IN}>&-
     _SYSUP_NOTICES_LOCK_IN=""
     wait "$_SYSUP_NOTICES_LOCK_PID" 2>/dev/null || true
     _SYSUP_NOTICES_LOCK_PID=""
-_SYSUP_NOTICES_LOCK_IN=""
+    _SYSUP_NOTICES_LOCK_IN=""
   fi
 }
 
@@ -831,7 +831,10 @@ _sysup_cron_save_notices() {
   for key in "${!cron_keys[@]}"; do
     final+=("$key")
   done
-  tmp="$(mktemp)" || { _sysup_notices_unlock; return 1; }
+  tmp="$(mktemp)" || {
+    _sysup_notices_unlock
+    return 1
+  }
   if ((${#final[@]})); then
     printf '%s\n' "${final[@]}" | LC_ALL=C sort -u >"$tmp"
   else
@@ -869,7 +872,7 @@ sysup_reconcile_excluded_pending() {
   # Nothing recorded and nothing to add: do not create state (or prompt
   # for sudo) on a host --cron has never run on.
   [[ -e "$baseline" || -n "$excluded_listing" ]] || return 0
-  if [[ -e "$baseline" && ( ! -f "$baseline" || ! -r "$baseline" ) ]]; then
+  if [[ -e "$baseline" && (! -f "$baseline" || ! -r "$baseline") ]]; then
     sysup_warn 'could not reconcile excluded-pending notices'
     return 0
   fi
