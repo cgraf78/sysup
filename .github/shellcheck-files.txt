@@ -15,6 +15,7 @@ program	lib/sysup/rpm.sh
 program	lib/sysup/systemd.sh
 program	test/run
 program	test/lib/test.sh
+program	test/lib/unprivileged.sh
 program	test/sysup-test
 program	test/pending-test
 program	test/provision-test

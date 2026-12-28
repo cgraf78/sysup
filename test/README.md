@@ -38,6 +38,8 @@ functions and shell state from reaching another.
   and family refusal, check-only behavior, and the `--exclude` rejection.
 - `lib/test.sh` provides only the assertions and guarded temporary directories
   these suites need. It is intentionally independent of dotfiles.
+- `lib/unprivileged.sh` starts each suite of an ordinary user without a way to
+  become root, on Linux. Every suite loads it right after its `set` line.
 
 Run everything with:
 
