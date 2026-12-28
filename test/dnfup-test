@@ -5,6 +5,8 @@
 # executables on PATH rather than shell functions, matching debup-test.
 
 set -euo pipefail
+# shellcheck source=lib/unprivileged.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/unprivileged.sh" || exit 1
 export NO_COLOR=1
 
 TEST_DIR=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
