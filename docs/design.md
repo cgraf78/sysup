@@ -79,6 +79,7 @@ Optional hooks, with defaults in `common.sh`:
 | `sysup_backend_checks <check-only>` | no-op | family-specific verification; `1` when no upgrade was requested, otherwise `0` |
 | `sysup_backend_check_service_restart <unit>` | allow every restart | `archup` defers `nvidia-persistenced` while the loaded NVIDIA driver differs from the installed one or the running kernel's module tree was replaced, and reports it unverified when either version cannot otherwise be read |
 | `sysup_backend_restart_services <pkg...>` | shared systemd restart | `debup` prefers `needrestart` |
+| `sysup_backend_pending_updates` | keep the `excluded-pending` keys as recorded | `archup` prints the updates the sync databases offer, so that saving the notices of a `--cron` run drops keys that a manual run resolved meanwhile |
 
 `sysup_backend_check_service_restart` returns 0 to allow a restart, 1 to defer
 it, or another status to mark service restarts unverified, which fails the run.
@@ -240,7 +241,9 @@ through `_sysup_cron`; with `--help` it prints help directly instead. In order:
    `SYSUP_STATE_DIR/last-cron` holds `time=<epoch>`, `status=<n>`, and
    `changed=yes|no`. A run that is not `--check-only` and reached the checks
    also replaces `SYSUP_STATE_DIR/cron-notices` with its standing-notice
-   keys (every kind except `warning`, `excluded-pending` included). Each
+   keys (every kind except `warning`, `excluded-pending` included). A manual
+   Arch upgrade brings the `excluded-pending` keys in that file up to date and
+   leaves the others alone (`sysup_reconcile_excluded_pending`). Each
    file is replaced by a rename, and a failure to write one is a warning
    printed outside the buffer.
 

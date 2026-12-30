@@ -1258,4 +1258,31 @@ _assert_eq "debup exclude: rejected before anything runs" \
   "" "$(cat "$DEBUP_APT_LOG")$(cat "$DEBUP_DPKG_QUERY_ARGS_LOG")"
 _SYSUP_NOTICE_FILE=""
 
+echo ""
+echo "=== debup: failures only the exit status reports ==="
+
+_debup_reset
+_debup_install_needrestart
+# shellcheck disable=SC2034 # read by the sourced debup under test.
+DEBUP_NEEDRESTART="$DEBUP_MOCK_BIN/needrestart"
+DEBUP_MOCK_NEEDRESTART_STATUS=1
+status=0
+sysup_backend_restart_services openssh-server >/dev/null 2>&1 || status=$?
+_assert_eq "debup restart: a failed needrestart fails the step" "1" "$status"
+
+_debup_reset
+sysup_backend_parse_arg --full-upgrade
+DEBUP_MOCK_UPGRADE_STATUS=42
+status=0
+sysup_backend_upgrade >/dev/null 2>&1 || status=$?
+_assert_eq "debup upgrade: propagates a full-upgrade failure" "42" "$status"
+
+# 2 is an ABI-compatible kernel upgrade: a security fix that needs a reboot.
+_debup_reset
+_debup_install_needrestart
+DEBUP_MOCK_NEEDRESTART_OUTPUT='NEEDRESTART-KSTA: 2'
+result=$(report_pending_state 2>&1)
+_assert_contains "debup reboot: an ABI-compatible kernel upgrade needs a reboot" \
+  "reboot required to complete" "$result"
+
 _test_summary

@@ -178,6 +178,20 @@ _common_alive() {
   kill -0 "$1" 2>/dev/null
 }
 
+echo "=== common: test folder ==="
+
+# The sudo keeper is stopped right after its start in some cases below. Bash can
+# then run this suite's EXIT trap in the keeper's process, which must not take
+# the fixtures away.
+(_sysup_test_cleanup) || true
+if [[ -d "$_SYSUP_TEST_TMP_ROOT" ]]; then
+  _pass "common folder: another process cannot delete it"
+else
+  _fail "common folder: another process cannot delete it"
+  exit 1
+fi
+
+echo ""
 echo "=== common: argument parsing ==="
 
 _common_reset
@@ -582,7 +596,7 @@ if ((EUID != 0)); then
 
   _common_reset
   result=$(
-    # shellcheck disable=SC2123 # deliberately leave no sudo on PATH.
+    # shellcheck disable=SC2123,SC2030 # deliberately leave no sudo on PATH here.
     PATH=/nonexistent
     sysup_scan_as_root echo scanned
   )
@@ -715,6 +729,9 @@ sysup_is_root() { ((COMMON_IS_ROOT)); }
 
 _cron_reset() {
   _common_reset
+  # Real --cron runs are root, which never starts the sudo keeper.
+  # shellcheck disable=SC2034 # read by the sourced common.sh under test.
+  SYSUP_SUDO_REFRESH=0
   COMMON_IS_ROOT=1
   COMMON_INHIBIT_DELAY=0
   COMMON_INHIBIT_FAIL=0
@@ -1041,5 +1058,203 @@ _cron_reset
 _common_main --cron -- --cron
 _assert_eq "common cron: --cron after -- is a package-manager argument" \
   "--cron" "$(cat "$COMMON_UPGRADE_LOG")"
+
+echo ""
+echo "=== common: follow-up steps decide the exit status ==="
+
+# After a clean upgrade a failed check, restart, or failed unit is reported by
+# nothing but the exit status, so each one alone must reach it.
+COMMON_STEP_FAIL=""
+# No systemd: what is under test needs no inhibitor, and starting one costs time.
+saved_systemd_dir="$SYSUP_SYSTEMD_RUN_DIR"
+SYSUP_SYSTEMD_RUN_DIR="$(_tmpdir)/absent"
+# shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+sysup_backend_checks() { [[ "$COMMON_STEP_FAIL" != checks ]]; }
+# shellcheck disable=SC2329
+sysup_backend_restart_services() { [[ "$COMMON_STEP_FAIL" != restarts ]]; }
+# shellcheck disable=SC2329
+sysup_restart_failed_units() { [[ "$COMMON_STEP_FAIL" != restart-failed ]]; }
+# shellcheck disable=SC2329
+sysup_report_failed_units() { [[ "$COMMON_STEP_FAIL" != failed-units ]]; }
+
+for step in "" checks restarts restart-failed failed-units; do
+  _cron_reset
+  COMMON_STEP_FAIL="$step"
+  expected=1
+  [[ -n "$step" ]] || expected=0
+  _common_main --cron --restart-failed
+  _assert_eq "common status: failing step '${step:-none}' decides the exit status" \
+    "$expected" "$COMMON_STATUS"
+  _assert_eq "common status: failing step '${step:-none}' is recorded in last-cron" \
+    "$expected" "$(_cron_status_field status)"
+done
+COMMON_STEP_FAIL=""
+SYSUP_SYSTEMD_RUN_DIR="$saved_systemd_dir"
+
+echo ""
+echo "=== common: what a --cron run leaves behind ==="
+
+# A daemon started by a package script inherits the lock descriptor. The run
+# must unlock explicitly, or every later night is skipped until it exits.
+if ((COMMON_REAL_FLOCK)); then
+  _cron_reset
+  COMMON_DAEMON_PID="$(_tmpdir)/daemon.pid"
+  # shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+  sysup_backend_checks() {
+    [[ -z "$COMMON_DAEMON_PID" ]] || {
+      # shellcheck disable=SC2217 # a daemon has no terminal.
+      sleep 30 </dev/null >/dev/null 2>&1 &
+      printf '%s\n' "$!" >"$COMMON_DAEMON_PID"
+    }
+  }
+  _common_main --cron
+  daemon=$(cat "$COMMON_DAEMON_PID")
+  COMMON_DAEMON_PID=""
+  _common_main --cron
+  _assert_eq "common cron: a surviving daemon of the last run does not hold the lock" \
+    "0" "$COMMON_STATUS"
+  kill "$daemon" 2>/dev/null || true
+fi
+
+# The removal is a package transaction too.
+_cron_reset
+# shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+sysup_backend_autoremove() {
+  if [[ -n "$_SYSUP_INHIBIT_PID" ]] && kill -0 "$_SYSUP_INHIBIT_PID" 2>/dev/null; then
+    printf 'inhibited\n' >>"$COMMON_AUTOREMOVE_LOG"
+  fi
+}
+_common_main --cron
+_assert_eq "common cron: the removal runs under the shutdown inhibitor" \
+  "inhibited" "$(cat "$COMMON_AUTOREMOVE_LOG")"
+
+# logind that never answers. Each poll advances the clock by a second, so the
+# ten-second deadline passes at once; the fixture ends by itself if it does not.
+_cron_reset
+COMMON_INHIBIT_DELAY=20
+COMMON_RESULT=$(
+  # shellcheck disable=SC2329 # called by the sourced wait loop.
+  sleep() {
+    SECONDS=$((SECONDS + 1))
+    command sleep 0.05
+  }
+  sysup_main --cron 2>&1
+) && COMMON_STATUS=0 || COMMON_STATUS=$?
+_assert_eq "common cron: an inhibitor that is never granted fails the run" "1" "$COMMON_STATUS"
+_assert_eq "common cron: an inhibitor that is never granted changes no package" \
+  "" "$(cat "$COMMON_HOOK_STATE")"
+
+# A killed run must not block shutdowns until someone notices.
+_cron_reset
+inhibit_pid_file="$(_tmpdir)/inhibit.pid"
+# The watcher looks for its owner every 5 s; a shorter sleep on its PATH keeps
+# the check itself and saves the wait.
+fast_sleep=$(_mock_bin)
+printf '#!/bin/sh\nPATH=/usr/bin:/bin exec sleep 0.1\n' >"$fast_sleep/sleep"
+chmod +x "$fast_sleep/sleep"
+# The group keeps this shell's "Killed" notice out of the output.
+{
+  # shellcheck disable=SC2031 # an earlier case changed PATH in its own subshell.
+  PATH="$fast_sleep:$PATH" SYSUP_RUN_DIR="$SYSUP_RUN_DIR" SYSUP_SYSTEMD_RUN_DIR="$SYSUP_SYSTEMD_RUN_DIR" bash -c '
+  . "$1/lib/sysup/common.sh"
+  _SYSUP_CRON=1
+  sysup_inhibit_shutdown
+  printf "%s\n" "$_SYSUP_INHIBIT_PID" >"$2"
+  kill -KILL "$$"
+' _ "$REPO_ROOT" "$inhibit_pid_file" || true
+} 2>/dev/null
+inhibit_pid=$(cat "$inhibit_pid_file")
+if [[ -n "$inhibit_pid" ]] && _common_poll "! kill -0 $inhibit_pid 2>/dev/null" 10; then
+  _pass "common cron: the inhibitor ends by itself after a killed run"
+else
+  _fail "common cron: the inhibitor ends by itself after a killed run (pid: $inhibit_pid)"
+  kill "$inhibit_pid" 2>/dev/null || true
+fi
+
+# State that cannot be written is said outside the buffer.
+_cron_reset
+saved_state_dir="$SYSUP_STATE_DIR"
+SYSUP_STATE_DIR="$(_tmpfile)/state"
+COMMON_RESULT=$(
+  # The wait allows 100 polls. Past 1000 it has no limit, so stop it here.
+  polls=0
+  # shellcheck disable=SC2329 # called by the sourced wait loop.
+  sleep() {
+    [[ "$1" == 0.1 ]] || command sleep "$1"
+    ((++polls < 1000)) || exit 9
+  }
+  sysup_main --cron 2>&1
+) || true
+SYSUP_STATE_DIR="$saved_state_dir"
+_assert_contains "common cron: an unwritable last-cron is reported" \
+  "could not record the last --cron run" "$COMMON_RESULT"
+
+echo ""
+echo "=== common: standing notices beside a manual run ==="
+
+# A manual run that hangs with the notices lock must not hold up the night.
+if ((COMMON_REAL_FLOCK)); then
+  _cron_reset
+  mkdir -p "$SYSUP_STATE_DIR"
+  lock_ready="$(_tmpdir)/lock-ready"
+  (
+    exec 9>>"$SYSUP_STATE_DIR/.cron-notices.lock"
+    flock -n 9 || exit 1
+    : >"$lock_ready"
+    exec sleep 20
+  ) &
+  lock_holder=$!
+  _common_poll "[[ -e '$lock_ready' ]]" 5 || _fail "common notices: the holder never took the lock"
+  COMMON_RESULT=$(
+    # The wait allows 100 polls. Past 1000 it has no limit, so stop it here.
+    polls=0
+    # shellcheck disable=SC2329 # called by the sourced wait loop.
+    sleep() {
+      [[ "$1" == 0.1 ]] || command sleep "$1"
+      ((++polls < 1000)) || exit 9
+    }
+    sysup_main --cron 2>&1
+  ) || true
+  _assert_contains "common notices: a lock that stays held ends the wait with a warning" \
+    "could not record standing notices" "$COMMON_RESULT"
+  kill "$lock_holder" 2>/dev/null || true
+  wait "$lock_holder" 2>/dev/null || true
+fi
+
+# Cron recorded two excluded packages. During the next run a manual run
+# resolves one and finds a newer version of the other; what it wrote wins.
+_cron_reset
+COMMON_UPGRADE_NOTICES=('excluded-pending:pkg-a 1 -> 2' 'excluded-pending:pkg-b 1 -> 2')
+_common_main --cron
+# shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+sysup_backend_checks() {
+  printf 'excluded-pending\tpkg-b 1 -> 3\n' >"$SYSUP_STATE_DIR/cron-notices"
+}
+_common_main --cron
+_assert_eq "common notices: a manual run's reconcile survives the --cron save" \
+  $'excluded-pending\tpkg-b 1 -> 3' "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+
+# With no key of its own to remove, only the live query knows it is resolved.
+_cron_reset
+# shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+sysup_backend_checks() { return 0; }
+# shellcheck disable=SC2329
+sysup_backend_pending_updates() { printf 'pkg-b 1 -> 2\n'; }
+COMMON_UPGRADE_NOTICES=('excluded-pending:pkg-a 1 -> 2' 'excluded-pending:pkg-b 1 -> 2')
+_common_main --cron
+unset -f sysup_backend_pending_updates
+_assert_eq "common notices: the save drops an excluded package that is no longer pending" \
+  $'excluded-pending\tpkg-b 1 -> 2' "$(cat "$SYSUP_STATE_DIR/cron-notices")"
+
+# Without a package list from before, nothing can tell what to restart.
+_cron_reset
+eval "_common_$(declare -f sysup_backend_snapshot)"
+# shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+sysup_backend_snapshot() { return 3; }
+_common_main --cron
+_assert_eq "common status: an unreadable package list fails the run" "3" "$COMMON_STATUS"
+_assert_eq "common status: an unreadable package list starts no upgrade" \
+  "" "$(cat "$COMMON_HOOK_STATE")"
+eval "$(declare -f _common_sysup_backend_snapshot | sed '1s/^_common_//')"
 
 _test_summary
