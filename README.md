@@ -296,8 +296,8 @@ needs a zypper with `needs-rebooting`. systemd integration is used when
 `systemctl` is available and systemd is the running init
 (`/run/systemd/system` exists); recording deferred
 restarts also uses `install` and `mktemp`. `--cron` needs Bash 4.1 or newer,
-`flock`, `date`, and, when present, `systemd-inhibit`. The Arch upgrade uses
-`mkfifo` to capture hook errors and checks boot signatures where `sbctl` is
+`flock`, `date`, and, when present, `systemd-inhibit`. The Arch upgrade
+uses `tee` to capture hook errors and checks boot signatures where `sbctl` is
 installed.
 
 The dispatcher and OS detection remain compatible with Bash 3.2 so an

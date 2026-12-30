@@ -357,6 +357,7 @@ id() {
   esac
 }
 
+# shellcheck disable=SC2329 # Exercised indirectly; a later case wraps it.
 yay() {
   if [[ "$1" == "-Si" && "$2" == "--aur" ]]; then
     if ((ARCHUP_YAY_AUR_QUERY_STATUS != 0)); then
@@ -2207,7 +2208,7 @@ mkdir -p "$SYSUP_STATE_DIR"
 printf '%s\n' $'boot-a\tgdm.service\t100' >"$ARCHUP_STATE_FILE"
 result=$(
   unset -f systemctl
-  # shellcheck disable=SC2123 # Deliberately hide any host systemctl.
+  # shellcheck disable=SC2123,SC2030 # Deliberately hide any host systemctl here.
   PATH=/nonexistent
   sysup_report_deferred_restarts 1 2>&1
 )
@@ -3197,5 +3198,108 @@ _archup_mock_add_package steady-pkg 1 ok 1.0
 result=$(sysup_backend_checks 2>&1)
 _assert_eq "archup notices: a clean check records nothing" "" "$(cat "$_SYSUP_NOTICE_FILE")"
 _SYSUP_NOTICE_FILE=""
+
+echo ""
+echo "=== archup: failures only the exit status reports ==="
+
+# A service that stops and does not come back.
+_archup_mock_reset
+_archup_mock_add_package demo-server 1 ok 1.0
+_archup_mock_add_service demo-server demo.service
+ARCHUP_ACTIVE_UNITS=(demo.service)
+eval "_archup_mock_$(declare -f systemctl)"
+# shellcheck disable=SC2329 # Exercised indirectly by the shared systemd helpers.
+systemctl() {
+  _archup_mock_systemctl "$@" || return
+  [[ "$1" != "${ARCHUP_SYSTEMCTL_FAIL_VERB:-}" ]] || return 1
+  if [[ "$*" == "show --property=CanStop"*" ${ARCHUP_SYSTEMCTL_FAIL_UNIT:-none}" ]]; then
+    return 1
+  fi
+}
+ARCHUP_SYSTEMCTL_FAIL_VERB=try-restart
+status=0
+sysup_restart_upgraded_services demo-server >/dev/null 2>&1 || status=$?
+_assert_eq "archup restart: a service that fails to restart fails the step" "1" "$status"
+ARCHUP_SYSTEMCTL_FAIL_VERB=""
+
+# One unit restarts, another cannot be judged.
+_archup_mock_add_service demo-server other.service
+ARCHUP_ACTIVE_UNITS=(demo.service other.service)
+ARCHUP_SYSTEMCTL_FAIL_UNIT=other.service
+status=0
+sysup_restart_upgraded_services demo-server >/dev/null 2>&1 || status=$?
+_assert_eq "archup restart: a unit that cannot be judged fails the step beside a restarted one" \
+  "1" "$status"
+_assert_contains "archup restart: the other unit is still restarted" \
+  "try-restart demo.service" "$(cat "$ARCHUP_SYSTEMCTL_LOG")"
+ARCHUP_SYSTEMCTL_FAIL_UNIT=""
+
+# One package can be listed, the other is gone from the database.
+ARCHUP_ACTIVE_UNITS=(demo.service)
+status=0
+sysup_restart_upgraded_services demo-server vanished-pkg >/dev/null 2>&1 || status=$?
+_assert_eq "archup restart: a package whose files cannot be listed fails the step" "1" "$status"
+
+ARCHUP_FAILED_UNITS="demo.service loaded failed failed Demo"
+ARCHUP_SYSTEMCTL_FAIL_VERB=restart
+status=0
+sysup_restart_failed_units >/dev/null 2>&1 || status=$?
+_assert_eq "archup restart-failed: a unit that fails again fails the step" "1" "$status"
+ARCHUP_SYSTEMCTL_FAIL_VERB=""
+
+# A failed DKMS or initramfs hook in the rebuild, not the upgrade.
+_archup_mock_reset
+_archup_mock_add_package broken-aur 1 broken
+eval "_archup_mock_$(declare -f yay)"
+# shellcheck disable=SC2329 # Exercised indirectly by the sourced backend.
+yay() {
+  [[ "$1 $2" != "-S --aur" ]] || printf 'error: command failed to execute correctly\n' >&2
+  _archup_mock_yay "$@"
+}
+status=0
+sysup_backend_upgrade >/dev/null 2>&1 || status=$?
+_assert_eq "archup hooks: a failed hook during the AUR rebuild fails the upgrade" "1" "$status"
+
+echo ""
+echo "=== backends: production defaults and shell options ==="
+
+# The suites source every backend into a shell that already has these options,
+# and point every path at a fixture. A wrong value in the shipped file would
+# show nowhere: the step is skipped or never waits, and the run exits 0.
+_archup_fresh_shell() {
+  # shellcheck disable=SC2031 # an earlier case changed PATH in its own subshell.
+  env -i PATH="$PATH" SYSUP_SOURCE_ONLY=1 bash -c "$@"
+}
+for backend in archup debup dnfup zypup; do
+  # shellcheck disable=SC2016 # expanded by the inner shell.
+  _assert_eq "$backend: sets its own strict options" "E e u pipefail" "$(_archup_fresh_shell \
+    '. "$1"; set=""; for o in E e u; do [[ $- != *$o* ]] || set+="$o "; done
+      [[ ! -o pipefail ]] || set+=pipefail; printf "%s\n" "$set"' \
+    _ "$REPO_ROOT/lib/sysup/$backend")"
+done
+# shellcheck disable=SC2016 # expanded by the inner shell.
+defaults='. "$1/lib/sysup/$2"; shift 2; for v; do printf "%s\n" "${!v}"; done'
+_assert_eq "archup: default system paths" \
+  $'/run/systemd/system\n/run/systemd/shutdown/scheduled\n/var/lib/sysup\n/var/lib/pacman/db.lck\n/usr/lib/modules' \
+  "$(_archup_fresh_shell "$defaults" _ "$REPO_ROOT" archup \
+    SYSUP_SYSTEMD_RUN_DIR SYSUP_SHUTDOWN_SCHEDULED_FILE SYSUP_STATE_DIR ARCHUP_DB_LOCK ARCHUP_MODULES_ROOT)"
+_assert_eq "debup: default paths, verb, and retry limit" \
+  $'/var/lib/apt/lists/lock\n/var/run/reboot-required\n/usr/local/sbin:/usr/sbin:/sbin\nupgrade\n5' \
+  "$(_archup_fresh_shell "$defaults" _ "$REPO_ROOT" debup \
+    DEBUP_LISTS_LOCK DEBUP_REBOOT_REQUIRED_FILE DEBUP_NEEDRESTART_SEARCH_PATH DEBUP_UPGRADE_VERB DEBUP_UPDATE_ATTEMPTS)"
+
+# A mount or timer that failed counts as much as a service.
+_archup_mock_reset
+# shellcheck disable=SC2329 # Exercised indirectly by the shared systemd helpers.
+systemctl() {
+  case " $* " in
+    *" --failed "*" --type="* | *" --failed "*" -t "*) ;;
+    *" --failed "*) printf 'data.mount loaded failed failed /data\n' ;;
+    *) printf 'disabled\n' ;;
+  esac
+}
+status=0
+sysup_report_failed_units >/dev/null 2>&1 || status=$?
+_assert_eq "archup failed units: a failed mount fails the run" "1" "$status"
 
 _test_summary
