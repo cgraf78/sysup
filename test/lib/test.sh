@@ -61,9 +61,12 @@ esac
   exit 1
 }
 
+# A background job that is signalled before Bash has reset its inherited traps
+# still runs this one. Only the shell that made the folder may delete it.
 _sysup_test_cleanup() {
   local status=$?
   trap - EXIT
+  [[ "${BASHPID:-$$}" == "$$" ]] || exit "$status"
   rm -rf "$_SYSUP_TEST_TMP_ROOT"
   exit "$status"
 }
