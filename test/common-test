@@ -180,6 +180,7 @@ _common_alive() {
 
 # Like _common_alive for a process that this suite is no parent of. In a
 # container whose PID 1 reaps nothing, it stays a zombie after its end.
+# shellcheck disable=SC2329 # _common_poll evaluates the call.
 _common_orphan_alive() {
   _common_alive "$1" || return
   [[ "$(cat "/proc/$1/stat" 2>/dev/null)" != *') Z '* ]]
