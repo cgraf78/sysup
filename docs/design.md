@@ -368,11 +368,12 @@ upgrade, `pacman -Qu` against the
 just-synced database lists excluded packages that still have updates, each
 an `excluded-pending` notice; a failed query is a warning.
 
-pacman exits 0 when an install scriptlet or ALPM hook fails. The upgrade's
-stderr is therefore copied (through `tee`, keeping it live and the command in
-the running shell) and matched, color sequences stripped, against the whole
-line `error: command failed to execute correctly`; a match fails the upgrade
-step and so also skips cleanup. Other `error:` lines, such as a mirror
+pacman exits 0 when an install scriptlet or ALPM hook fails. The stderr of the
+upgrade and of the orphan removal is therefore copied (through `tee`, keeping
+it live and the command in the running shell) and matched, color sequences
+stripped, against the whole lines `error: command failed to execute correctly`
+and `error: command terminated by signal <n>: <name>`; a match fails that step,
+and a failed upgrade step also skips cleanup. Other `error:` lines, such as a mirror
 failing over to the next, do not match. The match uses pacman's English
 wording, so a translated message locale hides it and only the sbctl check
 below remains.
@@ -390,7 +391,7 @@ Checks:
 | --- | --- |
 | Package database consistency (`pacman -Dk`) | fatal |
 | Missing shared libraries in foreign packages | fatal |
-| Unsigned boot-chain EFI images (`sbctl verify`, when installed) | fatal; unverifiable is advisory |
+| Unsigned, missing, or invalid boot-chain EFI images (`sbctl verify`, when installed) | fatal; unverifiable is advisory |
 | Pending `.pacnew`/`.pacsave` merges (`pacdiff --output`) | advisory |
 | Reboot required (`/usr/lib/modules/$(uname -r)/kernel` missing) | advisory |
 | Failed systemd units | fatal |
@@ -404,11 +405,15 @@ unavailable or empty release reports reboot state as unknown rather than
 required.
 
 The Secure Boot check runs `sbctl verify` through `sysup_scan_as_root` (sbctl
-needs root) and reads only its verdict lines, `✓ <path> is signed` and
-`✗ <path> is not signed`. An unsigned path ending in `EFI/Linux/*.efi`,
-`EFI/systemd/*.efi`, or `EFI/BOOT/*.efi`, compared case-folded because the ESP
-is FAT and may be mounted at `/boot`, `/efi`, or `/boot/efi`, fails the run:
-the firmware would refuse to boot it. Other unsigned files are ignored, in
+needs root) and reads only its lines about one file: `✓ <path> is signed`,
+`✗ <path> is not signed`, `‼ <path> does not exist` (a file of its database that
+is gone; verify still exits 0), `<path>: invalid pe header`, and
+`failed to read|verify file <path>: <error>`. Any but the first, for a path
+ending in `EFI/Linux/*.efi`, `EFI/systemd/*.efi`, or `EFI/BOOT/*.efi`, compared
+case-folded because the ESP is FAT and may be mounted at `/boot`, `/efi`, or
+`/boot/efi`, fails the run: the firmware could not boot it. A file removed on
+purpose stays in sbctl's database, and so in this report, until
+`sbctl remove-file`. Other files are ignored, in
 particular `/boot/vmlinuz-*`, which a UKI host never boots directly. Output
 with no verdict line (an unprivileged run, a changed format) is a warning
 rather than "all signed".

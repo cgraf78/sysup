@@ -112,6 +112,7 @@ _archup_mock_reset() {
   ARCHUP_ORPHAN_QUERY_WARNING=""
   ARCHUP_ORPHAN_QUERY_STATUS=0
   ARCHUP_REMOVE_STATUS=0
+  ARCHUP_REMOVE_STDERR=""
   # shellcheck disable=SC2034 # Read by the sourced backend removal hook.
   ARCHUP_CONFIRMATION_ARG=--noconfirm
   ARCHUP_FILE_STATUS=0
@@ -272,6 +273,7 @@ pacman() {
       ;;
     -Rn)
       printf '%s\n' "$*" >>"$ARCHUP_PACMAN_COMMAND_LOG"
+      [[ -z "$ARCHUP_REMOVE_STDERR" ]] || printf '%s\n' "$ARCHUP_REMOVE_STDERR" >&2
       ((ARCHUP_REMOVE_STATUS == 0)) || return "$ARCHUP_REMOVE_STATUS"
       # Removing a layer of orphans can expose the dependencies only they
       # required, which become the next layer.
@@ -2982,6 +2984,52 @@ _assert_eq "archup hooks: the driver reports the failed upgrade" "1" "$status"
 _assert_not_contains "archup hooks: a failed hook skips orphan removal" \
   "-Rn" "$(cat "$ARCHUP_PACMAN_COMMAND_LOG")"
 
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+ARCHUP_PM_STDERR="error: command terminated by signal 9: Killed"
+set +e
+result=$(sysup_backend_upgrade 2>&1)
+status=$?
+set -e
+_assert_eq "archup hooks: a killed hook fails the upgrade too" "1" "$status"
+_assert_contains "archup hooks: a killed hook is reported" \
+  "an install script or package hook failed during the upgrade" "$result"
+
+# Removing a package runs hooks too.
+for hook_error in "command failed to execute correctly" "command terminated by signal 9: Killed"; do
+  _archup_mock_reset
+  _archup_mock_add_package steady-pkg 1 ok 1.0
+  _archup_mock_add_package old-dep 1 ok 1.0
+  ARCHUP_ORPHANS=(old-dep)
+  ARCHUP_REMOVE_STDERR="error: $hook_error"
+  set +e
+  result=$(sysup_main 2>&1)
+  status=$?
+  set -e
+  _assert_eq "archup hooks: a failed hook during orphan removal fails the run ($hook_error)" \
+    "1" "$status"
+  _assert_contains "archup hooks: names the removal ($hook_error)" \
+    "package hook failed during the removal of orphaned packages" "$result"
+  _assert_contains "archup hooks: the removal's own stderr is still shown ($hook_error)" \
+    "$hook_error" "$result"
+  _assert_not_contains "archup hooks: the upgrade is not blamed ($hook_error)" \
+    "failed during the upgrade" "$result"
+done
+
+_archup_mock_reset
+_archup_mock_add_package steady-pkg 1 ok 1.0
+_archup_mock_add_package old-dep 1 ok 1.0
+ARCHUP_ORPHANS=(old-dep)
+ARCHUP_REMOVE_STATUS=3
+ARCHUP_REMOVE_STDERR="error: command failed to execute correctly"
+hook_tmp=$(_tmpdir)
+set +e
+TMPDIR="$hook_tmp" sysup_backend_autoremove apply >/dev/null 2>&1
+status=$?
+set -e
+_assert_eq "archup hooks: a failed removal keeps pacman's status" "3" "$status"
+_assert_eq "archup hooks: a removal leaves no stderr copy behind" "" "$(ls "$hook_tmp")"
+
 echo ""
 echo "=== archup: build user agents ==="
 
@@ -3166,6 +3214,64 @@ set -e
 _assert_eq "archup sbctl: a failing sbctl with signed images is advisory" "0" "$status"
 _assert_contains "archup sbctl: a failing sbctl is only partly verified" \
   "only partly verified" "$result"
+
+# What sbctl prints for a file of its database that is gone: verify goes on, and
+# exits 0.
+for mark in '‼' '[!]' $'\033[1;33m‼\033[0m'; do
+  _archup_mock_reset
+  ARCHUP_HAS_SBCTL=1
+  ARCHUP_SBCTL_OUTPUT="$mark /boot/EFI/Linux/arch-linux.efi does not exist
+✓ /boot/EFI/systemd/systemd-bootx64.efi is signed"
+  set +e
+  result=$(check_boot_signatures 2>&1)
+  status=$?
+  set -e
+  _assert_eq "archup sbctl: a missing UKI fails the check ($(printf %q "$mark"))" "1" "$status"
+  _assert_contains "archup sbctl: names the missing UKI ($(printf %q "$mark"))" \
+    $'the host may not boot:\n  /boot/EFI/Linux/arch-linux.efi (missing)\n' "$result"
+  _assert_not_contains "archup sbctl: a missing UKI is not called signed ($(printf %q "$mark"))" \
+    "ok: sbctl" "$result"
+done
+
+# A file that is no EFI binary: verify stops with status 1 for one in its
+# database, and an empty one is named twice.
+_archup_mock_reset
+ARCHUP_HAS_SBCTL=1
+ARCHUP_SBCTL_OUTPUT=$'\033[1;31mfailed to read file /boot/EFI/Linux/arch-linux.efi: EOF\033[0m
+\033[1;31m/boot/EFI/Linux/arch-linux.efi: invalid pe header\033[0m'
+ARCHUP_SBCTL_STATUS=1
+set +e
+result=$(check_boot_signatures 2>&1)
+status=$?
+set -e
+_assert_eq "archup sbctl: an empty UKI fails the check" "1" "$status"
+_assert_eq "archup sbctl: names the empty UKI once" "1" \
+  "$(grep -cx '  /boot/EFI/Linux/arch-linux.efi (invalid)' <<<"$result")"
+
+# One that verify only meets in the ESP does not stop it.
+_archup_mock_reset
+ARCHUP_HAS_SBCTL=1
+ARCHUP_SBCTL_OUTPUT="✓ /boot/EFI/systemd/systemd-bootx64.efi is signed
+failed to verify file /boot/EFI/Linux/arch-linux.efi: unexpected EOF"
+set +e
+result=$(check_boot_signatures 2>&1)
+status=$?
+set -e
+_assert_eq "archup sbctl: a UKI that cannot be parsed fails the check" "1" "$status"
+_assert_contains "archup sbctl: names the UKI that cannot be parsed" \
+  "/boot/EFI/Linux/arch-linux.efi (invalid)" "$result"
+
+_archup_mock_reset
+ARCHUP_HAS_SBCTL=1
+ARCHUP_SBCTL_OUTPUT="‼ /boot/vmlinuz-old does not exist
+/boot/EFI/tools/notes.efi: invalid pe header
+✓ /boot/EFI/Linux/arch-linux.efi is signed"
+set +e
+check_boot_signatures >/dev/null 2>&1
+status=$?
+set -e
+_assert_eq "archup sbctl: a missing or invalid file outside the boot chain is ignored" \
+  "0" "$status"
 
 _archup_mock_reset
 _archup_mock_add_package steady-pkg 1 ok 1.0
