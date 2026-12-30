@@ -3272,9 +3272,9 @@ _archup_fresh_shell() {
 }
 for backend in archup debup dnfup zypup; do
   # shellcheck disable=SC2016 # expanded by the inner shell.
-  _assert_eq "$backend: sets its own strict options" "Eeu pipefail" "$(_archup_fresh_shell \
-    '. "$1"; o=$-; [[ -o pipefail ]] && p=pipefail
-      printf "%s %s\n" "$(tr -cd Eeu <<<"$o" | fold -w1 | sort -f | paste -sd "")" "${p:-}"' \
+  _assert_eq "$backend: sets its own strict options" "E e u pipefail" "$(_archup_fresh_shell \
+    '. "$1"; set=""; for o in E e u; do [[ $- != *$o* ]] || set+="$o "; done
+      [[ ! -o pipefail ]] || set+=pipefail; printf "%s\n" "$set"' \
     _ "$REPO_ROOT/lib/sysup/$backend")"
 done
 # shellcheck disable=SC2016 # expanded by the inner shell.
