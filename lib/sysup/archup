@@ -923,7 +923,7 @@ sysup_backend_autoremove() {
 
   # Removal runs through pacman as root even when yay is installed: orphans
   # need no build step, so there is no reason to involve the AUR user. -n drops
-  # config backups, matching debup's purge.
+  # .pacsave copies of changed configuration files.
   #
   # Not -s: its recursive removal follows hard dependencies only, so it would
   # take a dependency that another package still lists as optional. Removing

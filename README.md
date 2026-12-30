@@ -176,8 +176,8 @@ with `gpgconf --kill all`.
 The Debian backend runs `apt-get update`, then
 `apt-get --with-new-pkgs upgrade -y`. This permits new dependencies without
 removing installed packages. `--full-upgrade` permits dependency-driven
-removals. After a successful upgrade, `apt-get --purge autoremove` removes
-packages no longer required. Neither step performs a release upgrade or edits
+removals. After a successful upgrade, `apt-get autoremove` removes
+packages no longer required and keeps their configuration files. Neither step performs a release upgrade or edits
 APT sources.
 
 It keeps locally modified conffiles, retries transient package-index failures,
