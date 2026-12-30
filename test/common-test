@@ -130,6 +130,8 @@ sysup_backend_parse_arg() {
 # No systemd is involved in these cases.
 # shellcheck disable=SC2329
 sysup_report_failed_units() { return 0; }
+# shellcheck disable=SC2329
+sysup_enabled_running_units() { return 0; }
 
 _common_reset() {
   : >"$COMMON_SUDO_LOG"
@@ -1264,5 +1266,349 @@ _assert_eq "common status: an unreadable package list fails the run" "3" "$COMMO
 _assert_eq "common status: an unreadable package list starts no upgrade" \
   "" "$(cat "$COMMON_HOOK_STATE")"
 eval "$(declare -f _common_sysup_backend_snapshot | sed '1s/^_common_//')"
+
+echo ""
+echo "=== common: services that ran before the upgrade ==="
+
+# The stubs above end here: the real functions ask this fake systemctl. Each
+# line of UNITS is one loaded unit, "id|load|active|sub|enabled|restarts|triggers"
+# with an optional "|since", in seconds after boot (the host is up for a day), and
+# an optional "|job", the number of a queued job.
+# Look N at named units reads UNITS.N instead where a case wrote one.
+# shellcheck source=../lib/sysup/systemd.sh
+. "$REPO_ROOT/lib/sysup/systemd.sh"
+COMMON_UNITS="$(_tmpdir)/units"
+COMMON_UNITS_STATUS=0
+SYSUP_SETTLE_DELAY=0
+# shellcheck disable=SC2034 # read by the sourced systemd.sh under test.
+SYSUP_PENDING_LOOKS=12
+SYSUP_UPTIME_FILE="$(_tmpdir)/uptime"
+printf '86400.25 1000.00\n' >"$SYSUP_UPTIME_FILE"
+# shellcheck disable=SC2329 # invoked indirectly by the shared systemd helpers.
+systemctl() {
+  local table="$COMMON_UNITS" look name line
+  local -a names=()
+  local id load active sub enabled restarts triggers since job
+
+  printf '%s\n' "$*" >>"$COMMON_SYSTEMCTL_LOG"
+  ((COMMON_UNITS_STATUS == 0)) || return "$COMMON_UNITS_STATUS"
+  case "$1" in
+    show) ;;
+    is-active)
+      [[ "$(awk -F'|' -v id="${!#}" '$1 == id { print $3 }' "$COMMON_UNITS")" == active ]]
+      return
+      ;;
+    --failed)
+      awk -F'|' '$3 == "failed" { print $1, $2, $3, $4, "mock unit" }' "$COMMON_UNITS"
+      return
+      ;;
+    is-enabled) printf 'enabled\n' && return ;;
+    *) return 0 ;;
+  esac
+  while [[ "$1" != -- ]]; do shift; done
+  shift
+  if [[ "$1" == '*'* ]]; then
+    for name in "$@"; do
+      # Unquoted: the pattern matches unit names as systemctl does it.
+      # shellcheck disable=SC2254
+      while IFS='|' read -r id _; do
+        case "$id" in $name) names+=("$id") ;; esac
+      done <"$table"
+    done
+    set -- "${names[@]+"${names[@]}"}"
+  else
+    look=$(($(cat "$COMMON_UNITS.looks") + 1))
+    printf '%s\n' "$look" >"$COMMON_UNITS.looks"
+    [[ ! -e "$COMMON_UNITS.$look" ]] || table="$COMMON_UNITS.$look"
+  fi
+  for name in "$@"; do
+    line=$(awk -F'|' -v id="$name" '$1 == id' "$table")
+    # A unit that systemd does not have still gets an answer.
+    [[ -n "$line" ]] || line="$name|not-found|inactive|dead||0|"
+    IFS='|' read -r id load active sub enabled restarts triggers since job <<<"$line"
+    # The order is systemd's own, whatever the order of the request.
+    printf 'Id=%s\nTriggeredBy=%s\nLoadState=%s\nActiveState=%s\nSubState=%s\nUnitFileState=%s\nActiveEnterTimestampMonotonic=%s\n' \
+      "$id" "$triggers" "$load" "$active" "$sub" "$enabled" "$((${since:-60} * 1000000))"
+    [[ "$id" != *.service ]] || printf 'NRestarts=%s\n' "$restarts"
+    printf 'Job=%s\n\n' "$job"
+  done
+}
+
+# _units_case AFTER [ARG...]: run sysup with ARGs on a host whose units become
+# AFTER during the upgrade. COMMON_UNITS holds what ran before it.
+# shellcheck disable=SC2329 # invoked indirectly by sysup_main.
+sysup_backend_upgrade() {
+  printf 'upgraded\n' >>"$COMMON_UPGRADE_LOG"
+  [[ ! -e "$COMMON_UNITS.after" ]] || cp "$COMMON_UNITS.after" "$COMMON_UNITS"
+  return "$COMMON_UPGRADE_STATUS"
+}
+_units_reset() {
+  _cron_reset
+  COMMON_UNITS_STATUS=0
+  rm -f "$COMMON_UNITS".*
+  printf '0\n' >"$COMMON_UNITS.looks"
+  printf '%s\n' "$@" >"$COMMON_UNITS"
+}
+_units_after() {
+  printf '%s\n' "$@" >"$COMMON_UNITS.after"
+}
+_units_look() {
+  local look="$1"
+  shift
+  printf '%s\n' "$@" >"$COMMON_UNITS.$look"
+}
+
+web_up='web.service|loaded|active|running|enabled|0|'
+web_looping='web.service|loaded|activating|auto-restart|enabled|3|'
+web_lost='running before the upgrade but not now:'
+
+_units_reset "$web_up"
+_common_main --cron
+_assert_eq "common units: a service that still runs is no finding" "0" "$COMMON_STATUS"
+_assert_contains "common units: the log says so" \
+  "ok: the services running before the upgrade still run" \
+  "$(cat "$SYSUP_STATE_DIR/last-cron.log")"
+_assert_eq "common units: a quiet night prints nothing" "" "$COMMON_RESULT"
+
+_units_reset "$web_up"
+_units_after "$web_looping"
+_common_main --cron
+_assert_eq "common units: a service in a crash loop fails the run after five looks" \
+  "1 6" "$COMMON_STATUS $(cat "$COMMON_UNITS.looks")"
+_assert_contains "common units: names the crash loop and its state" \
+  "$web_lost"$'\n  web.service: activating (auto-restart)' "$COMMON_RESULT"
+
+# Up at every look, but systemd started it again in between.
+_units_reset "$web_up"
+for look in 1 2 3 4 5 6; do
+  _units_look "$look" "web.service|loaded|active|running|enabled|$look|"
+done
+_common_main --cron
+_assert_eq "common units: a service that keeps crashing between looks fails the run" \
+  "1" "$COMMON_STATUS"
+_assert_contains "common units: says that it keeps restarting" \
+  "  web.service: keeps restarting (6 times so far)" "$COMMON_RESULT"
+
+# Down at first, for example until its database is up again.
+_units_reset "$web_up"
+_units_look 1 "$web_looping"
+_units_look 2 "$web_looping"
+_units_look 3 'web.service|loaded|active|running|enabled|4|'
+_units_look 4 'web.service|loaded|active|running|enabled|4|'
+_units_look 5 'web.service|loaded|active|running|enabled|4|'
+_units_look 6 'web.service|loaded|active|running|enabled|4|'
+_common_main --cron
+_assert_eq "common units: a service that recovers is no finding" "0" "$COMMON_STATUS"
+
+_units_reset "$web_up" 'app.service|loaded|active|running|enabled|0|'
+_units_after "$web_up" 'app.service|loaded|inactive|dead|enabled|0|'
+_common_main --cron
+_assert_eq "common units: a stopped service fails the run" "1" "$COMMON_STATUS"
+_assert_contains "common units: names only the stopped service" \
+  "$web_lost"$'\n  app.service: inactive (dead)' "$COMMON_RESULT"
+_assert_not_contains "common units: not the one that runs" "  web.service" "$COMMON_RESULT"
+
+_units_reset "$web_up"
+_units_after 'other.service|loaded|active|running|enabled|0|'
+_common_main --cron
+_assert_eq "common units: a removed service fails the run" "1" "$COMMON_STATUS"
+_assert_contains "common units: says that the unit is gone" \
+  "  web.service: inactive, but the unit no longer exists" "$COMMON_RESULT"
+
+_units_reset "$web_up"
+_units_after 'web.service|not-found|active|running||0|'
+_common_main --cron
+_assert_eq "common units: a process without its unit file fails the run" "1" "$COMMON_STATUS"
+_assert_contains "common units: says that it runs without one" \
+  "  web.service: active, but the unit no longer exists" "$COMMON_RESULT"
+
+_units_reset 'job.timer|loaded|active|waiting|enabled||' 'api.socket|loaded|active|listening|enabled||'
+_units_after 'job.timer|loaded|inactive|dead|enabled||' 'api.socket|loaded|inactive|dead|enabled||'
+_common_main --cron
+_assert_contains "common units: covers timers and sockets" \
+  $'  api.socket: inactive (dead)\n  job.timer: inactive (dead)' \
+  "$(printf '%s\n' "$COMMON_RESULT" | sort)"
+
+# What may stop without being lost.
+_units_reset 'job.service|loaded|active|running|enabled|0|job.timer' 'job.timer|loaded|active|running|enabled||'
+_units_after 'job.service|loaded|inactive|dead|enabled|0|job.timer' 'job.timer|loaded|active|waiting|enabled||'
+_common_main --cron
+_assert_eq "common units: a finished job behind its active timer is no finding" "0" "$COMMON_STATUS"
+
+_units_reset 'job.service|loaded|active|running|enabled|0|job.timer' 'job.timer|loaded|active|running|enabled||'
+_units_after 'job.service|loaded|inactive|dead|enabled|0|job.timer' 'job.timer|loaded|inactive|dead|enabled||'
+_common_main --cron
+_assert_contains "common units: a job whose timer stopped too is lost" \
+  "  job.service: inactive (dead)" "$COMMON_RESULT"
+
+_units_reset 'engine.service|loaded|active|running|enabled|0|engine.socket' 'engine.socket|loaded|active|running|enabled||'
+_units_after 'engine.service|loaded|inactive|dead|enabled|0|engine.socket' 'engine.socket|loaded|active|listening|enabled||'
+_common_main --cron
+_assert_contains "common units: an active socket does not excuse a stopped daemon" \
+  "  engine.service: inactive (dead)" "$COMMON_RESULT"
+
+# Up for 29 minutes: something that comes and goes. Up for 31: a daemon.
+_units_reset 'idle.service|loaded|active|running|enabled|0||84660' 'daemon.service|loaded|active|running|enabled|0||84540'
+_units_after "$web_up"
+_common_main --cron
+_assert_contains "common units: a unit that was up for long is missed" "  daemon.service:" "$COMMON_RESULT"
+_assert_not_contains "common units: one that had just started is not" "idle.service" "$COMMON_RESULT"
+
+saved_uptime_file="$SYSUP_UPTIME_FILE"
+for SYSUP_UPTIME_FILE in /nonexistent/uptime "$(_tmpfile)"; do
+  _units_reset 'idle.service|loaded|active|running|enabled|0||84660'
+  _units_after "$web_up"
+  _common_main --cron
+  _assert_contains "common units: without an uptime every unit is watched" "  idle.service:" "$COMMON_RESULT"
+done
+SYSUP_UPTIME_FILE="$saved_uptime_file"
+# A container with an uptime of its own, shorter than systemd's clock.
+_units_reset 'daemon.service|loaded|active|running|enabled|0||900000'
+_units_after "$web_up"
+_common_main --cron
+_assert_contains "common units: a clock that does not fit excludes nothing" "  daemon.service:" "$COMMON_RESULT"
+
+# A slow start gets more looks than a crash loop, but not for ever.
+starting='web.service|loaded|activating|start|enabled|0|'
+_units_reset "$web_up"
+for look in 1 2 3 4 5 6; do _units_look "$look" "$starting"; done
+_common_main --cron
+_assert_eq "common units: a service that takes long to start is no finding" "0" "$COMMON_STATUS"
+_units_reset "$web_up"
+_units_after "$starting"
+_common_main --cron
+_assert_eq "common units: one that never gets there fails the run after its last look" \
+  "1 13" "$COMMON_STATUS $(cat "$COMMON_UNITS.looks")"
+_assert_contains "common units: says that it is still starting" \
+  "  web.service: activating (start)" "$COMMON_RESULT"
+for pending in 'web.service|loaded|deactivating|stop-sigterm|enabled|0|' \
+  'web.service|loaded|inactive|dead|enabled|0|||4711'; do
+  _units_reset "$web_up"
+  for look in 1 2 3 4 5 6; do _units_look "$look" "$pending"; done
+  _common_main --cron
+  _assert_eq "common units: neither is one that systemd still works on ($pending)" "0" "$COMMON_STATUS"
+done
+_units_reset "$web_up"
+_units_look 1 "$starting"
+_common_main
+_assert_contains "common units: a run at a terminal says what it waits for" \
+  $'waiting for:\n  web.service: activating (start)' "$COMMON_RESULT"
+# A slow start does not use up the looks of what waits for it.
+_units_reset "$web_up" 'db.service|loaded|active|running|enabled|0|'
+for look in 1 2 3 4 5 6; do
+  _units_look "$look" "web.service|loaded|activating|auto-restart|enabled|$look|" \
+    'db.service|loaded|activating|start|enabled|0|'
+done
+for look in 7 8; do
+  _units_look "$look" "web.service|loaded|activating|auto-restart|enabled|$look|" \
+    'db.service|loaded|active|running|enabled|0|'
+done
+_common_main --cron
+_assert_eq "common units: a service that comes up after a slow one is no finding" "0" "$COMMON_STATUS"
+# Nor those of its own second attempt.
+_units_reset "$web_up"
+for look in 1 2 3 4 5 6; do _units_look "$look" "$starting"; done
+for look in 7 8; do _units_look "$look" 'web.service|loaded|active|running|enabled|1|'; done
+_common_main --cron
+_assert_eq "common units: a slow start that works the second time is no finding" "0" "$COMMON_STATUS"
+# systemd restarts it during each start: that is a crash loop.
+_units_reset "$web_up"
+for look in 1 2 3 4 5 6 7 8; do _units_look "$look" "web.service|loaded|activating|start-pre|enabled|$look|"; done
+_common_main --cron
+_assert_eq "common units: a crash during the start gets no more looks" \
+  "1 6" "$COMMON_STATUS $(cat "$COMMON_UNITS.looks")"
+
+_units_reset 'helper.service|loaded|active|running|static|0|' 'run-1.service|loaded|active|running|transient|0|' \
+  'once.service|loaded|activating|start|enabled|0|' 'getty@tty1.service|loaded|active|running|enabled|0|'
+_units_after "$web_up"
+_common_main --cron
+_assert_eq "common units: static, transient, starting, and session units are not watched" \
+  "0" "$COMMON_STATUS"
+
+_units_reset "$web_up"
+_units_after 'web.service|loaded|failed|failed|enabled|5|'
+_common_main --cron
+_assert_eq "common units: a failed service fails the run" "1" "$COMMON_STATUS"
+_assert_contains "common units: says that a failed service ran before" \
+  "$web_lost"$'\n  web.service: failed (failed)' "$COMMON_RESULT"
+
+_units_reset 'legacy.service|loaded|active|exited|generated|0|' 'boot.service|loaded|active|exited|enabled-runtime|0|'
+_units_after "$web_up"
+_common_main --cron
+_assert_contains "common units: a service made from an init script is watched" "  legacy.service:" "$COMMON_RESULT"
+_assert_contains "common units: one enabled until the next boot is watched" "  boot.service:" "$COMMON_RESULT"
+
+# The looks are only worth something with time between them.
+_units_reset "$web_up"
+_units_after "$web_looping"
+waits="$(_tmpfile)"
+(
+  # shellcheck disable=SC2329 # called by the sourced settle loop.
+  sleep() { [[ "$1" != 7 ]] || printf 'wait\n' >>"$waits"; }
+  # shellcheck disable=SC2030 # only for this run.
+  SYSUP_SETTLE_DELAY=7
+  _common_main --cron
+)
+_assert_eq "common units: waits before the first verdict and between two looks" \
+  "5" "$(grep -c wait "$waits")"
+
+# When it runs, and when systemd cannot answer.
+_units_reset "$web_up"
+_units_after "$web_looping"
+_common_main
+_assert_eq "common units: a run at a terminal reports it too" "1" "$COMMON_STATUS"
+
+_units_reset "$web_up"
+SYSUP_SETTLE_DELAY=60
+_common_main
+_assert_eq "common units: a run at a terminal does not wait when all is up" \
+  "0 1" "$COMMON_STATUS $(cat "$COMMON_UNITS.looks")"
+# shellcheck disable=SC2034 # read by the sourced systemd.sh under test.
+SYSUP_SETTLE_DELAY=0
+
+_units_reset "$web_up"
+_units_after "$web_looping"
+COMMON_UPGRADE_STATUS=7
+_common_main --cron
+_assert_eq "common units: the upgrade status stays final" "7" "$COMMON_STATUS"
+_assert_contains "common units: a failed upgrade still reports the lost service" \
+  "$web_lost" "$COMMON_RESULT"
+
+_units_reset "$web_looping"
+_common_main --cron --check-only
+_assert_not_contains "common units: --check-only compares nothing" \
+  "running before the upgrade" "$(cat "$SYSUP_STATE_DIR/last-cron.log")"
+
+_units_reset "$web_up"
+COMMON_UNITS_STATUS=1
+_common_main
+_assert_contains "common units: an unreadable list before the upgrade is a warning" \
+  "warning: could not list running services" "$COMMON_RESULT"
+_assert_eq "common units: and does not stop the upgrade" "upgraded" "$(cat "$COMMON_UPGRADE_LOG")"
+
+_units_reset "$web_up"
+COMMON_UNITS_STATUS=1
+set +e
+result=$(sysup_report_lost_units web.service 2>&1)
+status=$?
+set -e
+_assert_eq "common units: an unreadable state afterwards fails" "1" "$status"
+_assert_contains "common units: says that nothing is verified" \
+  "the services running before the upgrade are unverified" "$result"
+
+# Lines are matched to names by position, so an answer with a unit missing
+# proves nothing about the others.
+_units_reset "$web_up" 'app.service|loaded|active|running|enabled|0|'
+set +e
+result=$(
+  # shellcheck disable=SC2329 # invoked indirectly by the shared helpers.
+  _sysup_unit_states() { printf 'loaded|inactive|dead|enabled|0||app.service\n'; }
+  sysup_report_lost_units web.service app.service 2>&1
+)
+status=$?
+set -e
+_assert_eq "common units: an incomplete answer fails" "1" "$status"
+_assert_contains "common units: and names no service as lost" \
+  "the services running before the upgrade are unverified" "$result"
 
 _test_summary

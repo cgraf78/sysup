@@ -1065,8 +1065,8 @@ _sysup_run() {
   local -a upgraded_packages=()
   local before_packages="" after_packages="" stage=""
   local changed_listing="" unique_listing="" extra_listing=""
-  local -a extra_packages=()
-  local upgrade_status=0 status=0
+  local -a extra_packages=() running_units=()
+  local upgrade_status=0 status=0 running_listing=""
   local followup_status=0 upgrade_attempted=0 package_diff_known=0
   local exclude_listing
 
@@ -1168,6 +1168,11 @@ _sysup_run() {
       sysup_log "upgrading system"
       stage="the system upgrade"
       upgrade_attempted=1
+      if sysup_systemd_running; then
+        running_listing="$(sysup_enabled_running_units)" ||
+          sysup_warn 'could not list running services; a service that does not come back is not reported'
+        [[ -z "$running_listing" ]] || mapfile -t running_units <<<"$running_listing"
+      fi
       sysup_backend_upgrade "${upgrade_args[@]+"${upgrade_args[@]}"}" || upgrade_status=$?
     fi
 
@@ -1283,6 +1288,10 @@ _sysup_run() {
   if ((restart_failed && check_only == 0)); then
     sysup_restart_failed_units || status=1
   fi
+
+  # With --no-restart-upgraded-services too: package scripts and the removal
+  # also stop services. The list is empty under --check-only.
+  sysup_report_lost_units "${running_units[@]+"${running_units[@]}"}" || status=1
 
   # Every run repeats pending deferred-restart reminders, including
   # --check-only, which must not prune the record.

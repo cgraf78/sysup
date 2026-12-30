@@ -252,6 +252,14 @@ systemd, or systemd installed but not running as the init system (a container
 or chroot), is a supported no-op; an unreachable or failed systemd query is an
 error rather than being mistaken for a healthy empty result.
 
+At the end, every enabled service, socket, and timer that had been up for half
+an hour before the upgrade must still run. One that crashes in a loop, stayed
+down because of a dependency, or was stopped or removed by a package fails the
+run and is named with its state; systemd's own list of failed units does not
+show these. An unattended run waits ten seconds for late crashes. A missing
+service gets up to fifty seconds to come back, one that is still starting up to
+five minutes.
+
 See [`docs/design.md`](docs/design.md) for the hook contract and detailed run
 ordering.
 
