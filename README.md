@@ -135,12 +135,15 @@ packages are rebuilt and their active services are restarted even when the
 rebuilt package version is unchanged.
 
 pacman exits 0 even when an install hook fails, so an upgrade whose output
-contains pacman's `error: command failed to execute correctly` (a failed
-mkinitcpio, UKI, or signing hook, say) is treated as a failed upgrade; the
-match uses pacman's English wording. When `sbctl` is installed, the checks also
-run `sbctl verify` and fail when a unified kernel image or boot loader under
-`EFI/Linux`, `EFI/systemd`, or `EFI/BOOT` is unsigned; an unsigned
-`/boot/vmlinuz-*`, expected on hosts that boot a UKI, is ignored.
+contains pacman's `error: command failed to execute correctly` or
+`error: command terminated by signal ...` (a failed or killed mkinitcpio, UKI,
+or signing hook, say) is treated as a failed upgrade, and such a line during
+the removal of orphaned packages fails the run; the match uses pacman's
+English wording. When `sbctl` is installed, the checks also run `sbctl verify`
+and fail when a unified kernel image or boot loader under `EFI/Linux`,
+`EFI/systemd`, or `EFI/BOOT` is unsigned, missing, or no valid EFI binary; an
+unsigned `/boot/vmlinuz-*`, expected on hosts that boot a UKI, is ignored. A
+boot image removed on purpose is reported until `sbctl remove-file` forgets it.
 
 `--exclude` names reach `yay` or `pacman` as one `--ignore=a,b` argument.
 Explicit rebuild and orphan removal targets also skip those packages. The

@@ -48,12 +48,13 @@ ARCHUP_BUILD_USER=""
 ARCHUP_PM_ERRORS=""
 
 # What pacman prints when an install scriptlet or an ALPM hook (mkinitcpio, a
-# UKI generator, sbctl's signing hook) exits non-zero. The transaction still
-# completes and pacman still exits 0, so this line is the only signal that the
-# initramfs or UKI may not have been rebuilt or signed. It is matched as a
-# whole line in pacman's English wording: a translated message locale hides
-# it, and then only the sbctl verification in the checks remains.
-ARCHUP_HOOK_ERROR_LINES=('error: command failed to execute correctly')
+# UKI generator, sbctl's signing hook) exits non-zero, or is killed, for example
+# for lack of memory. The transaction still completes and pacman still exits 0,
+# so this line is the only signal that the initramfs or UKI may not have been
+# rebuilt or signed. It is matched as a whole line in pacman's English wording:
+# a translated message locale hides it, and then only the sbctl verification in
+# the checks remains.
+ARCHUP_HOOK_ERROR_RE='error: command (failed to execute correctly|terminated by signal [0-9]+: .*)'
 
 archup_is_root() {
   ((EUID == 0))
@@ -166,17 +167,28 @@ archup_run_captured() {
 # failure line. pacman colors its prefixes when stdout is a terminal, even on
 # stderr, so SGR sequences are stripped before the whole-line match.
 archup_hook_failed() {
-  local wanted
-  local -a patterns=()
-
   [[ -n "$ARCHUP_PM_ERRORS" && -s "$ARCHUP_PM_ERRORS" ]] || return 1
-  for wanted in "${ARCHUP_HOOK_ERROR_LINES[@]}"; do
-    patterns+=(-e "$wanted")
-  done
   # Not grep -q: exiting at the first match would SIGPIPE sed, and pipefail
   # would turn the match into a failure.
   sed $'s/\033\\[[0-9;]*m//g; s/\r$//' "$ARCHUP_PM_ERRORS" |
-    grep -Fx "${patterns[@]}" >/dev/null
+    grep -Ex -- "$ARCHUP_HOOK_ERROR_RE" >/dev/null
+}
+
+# Create the file ARCHUP_PM_ERRORS names for one step and print its path.
+archup_new_error_file() {
+  if [[ -n ${TMPDIR:-} ]]; then
+    mktemp -- "${TMPDIR%/}/sysup-stderr.XXXXXX"
+  else
+    mktemp
+  fi
+}
+
+# Return 1, and say so, when a hook failed during the step "$1".
+archup_check_hooks() {
+  archup_hook_failed || return 0
+  printf '\nerror: an install script or package hook failed during %s (see the line "error: command ..." above); the initramfs, unified kernel image, or Secure Boot signatures may be stale\n' \
+    "$1" >&2
+  return 1
 }
 
 archup_run_yay() {
@@ -803,22 +815,39 @@ check_package_database() {
 }
 
 # `sbctl verify` result lines: a check or cross mark (or the equivalent ASCII
-# marker with SBCTL_UNICODE=0), the path, and its signature verdict.
-ARCHUP_SBCTL_RESULT_RE='^(✓|✗|✔|✘|\[[+-]\]) (/.+) is (not )?signed$'
+# marker with SBCTL_UNICODE=0), the path, and its signature verdict. A file of
+# sbctl's database that is gone gets a warning mark, and verify still exits 0.
+ARCHUP_SBCTL_RESULT_RE='^(✓|✗|✔|✘|‼|\[[+!-]\]) (/.+) (is signed|is not signed|does not exist)$'
+# A file that is no EFI binary, or cannot be read or parsed, has no mark. verify
+# ends at the first one in its database, and passes over one it only finds in
+# the ESP.
+ARCHUP_SBCTL_INVALID_RE='^(/[^:]+): invalid pe header$|^failed to (read|verify) file (/[^:]+): '
 
-# Read `sbctl verify` output on stdin and print each boot-chain file it reports
-# unsigned. Require at least one boot-chain verdict before reporting success,
+# Read `sbctl verify` output on stdin and print "<verdict> <path>" for each
+# boot-chain file it does not report signed; the verdict is unsigned, missing,
+# or invalid. Require at least one boot-chain verdict before reporting success,
 # since an unsigned plain vmlinuz alone says nothing about the boot chain.
-archup_sbctl_unsigned() {
-  local cleaned line path seen=0
+archup_sbctl_findings() {
+  local cleaned line path verdict seen=0
 
   cleaned="$(sed $'s/\033\\[[0-9;]*m//g; s/\r$//')" || return 1
   while IFS= read -r line; do
-    [[ "$line" =~ $ARCHUP_SBCTL_RESULT_RE ]] || continue
-    path="${BASH_REMATCH[2]}"
+    if [[ "$line" =~ $ARCHUP_SBCTL_RESULT_RE ]]; then
+      path="${BASH_REMATCH[2]}"
+      case "${BASH_REMATCH[3]}" in
+        'is signed') verdict="" ;;
+        'is not signed') verdict=unsigned ;;
+        *) verdict=missing ;;
+      esac
+    elif [[ "$line" =~ $ARCHUP_SBCTL_INVALID_RE ]]; then
+      path="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+      verdict=invalid
+    else
+      continue
+    fi
     archup_boot_chain_file "$path" || continue
     seen=1
-    [[ -z "${BASH_REMATCH[3]}" ]] || printf '%s\n' "$path"
+    [[ -z "$verdict" ]] || printf '%s %s\n' "$verdict" "$path"
   done <<<"$cleaned"
   ((seen))
 }
@@ -837,29 +866,43 @@ archup_boot_chain_file() {
   return 1
 }
 
-# Fatal when sbctl tracks a boot-chain EFI binary that is no longer signed:
-# the upgrade replaced it (a new UKI, a systemd-boot update) and signing did
-# not follow, and the next boot would fail Secure Boot. Runs only where sbctl
-# is installed. Runs through sysup_scan_as_root because sbctl needs root to
-# read its keys and the ESP; an unprivileged --check-only run cannot verify
-# and says so instead of prompting.
+# Fatal when sbctl reports a boot-chain EFI binary that is no longer signed (the
+# upgrade replaced it, a new UKI or a systemd-boot update, and signing did not
+# follow), is missing, or is no valid EFI binary (a full ESP, an interrupted
+# rebuild): the next boot would fail. Runs only where sbctl is installed. Runs
+# through sysup_scan_as_root because sbctl needs root to read its keys and the
+# ESP; an unprivileged --check-only run cannot verify and says so instead of
+# prompting.
 check_boot_signatures() {
-  local output listing status=0
-  local -a unsigned=()
+  local output listing verdict path status=0
+  local -a unsigned=() broken=()
 
   command -v sbctl >/dev/null 2>&1 || return 0
   sysup_log "checking Secure Boot signatures of boot-chain EFI images"
   output="$(sysup_scan_as_root sbctl verify 2>&1)" || status=$?
-  if ! listing="$(archup_sbctl_unsigned <<<"$output")"; then
+  if ! listing="$(archup_sbctl_findings <<<"$output")"; then
     [[ -z "$output" ]] || printf '%s\n' "$output" >&2
     sysup_warn "could not verify Secure Boot signatures; sbctl verify reported no boot-chain results (status $status)"
     return 0
   fi
   if [[ -n "$listing" ]]; then
-    mapfile -t unsigned <<<"$listing"
+    # A file that cannot be read is named twice.
+    while read -r verdict path; do
+      case "$verdict" in
+        unsigned) unsigned+=("$path") ;;
+        *) broken+=("$path ($verdict)") ;;
+      esac
+    done < <(sort -u <<<"$listing")
     printf '%s\n' "$output"
-    printf '\nerror: sbctl reports unsigned boot-chain EFI images; verify Secure Boot before rebooting:\n' >&2
-    printf '  %s\n' "${unsigned[@]}" >&2
+    if ((${#unsigned[@]})); then
+      printf '\nerror: sbctl reports unsigned boot-chain EFI images; verify Secure Boot before rebooting:\n' >&2
+      printf '  %s\n' "${unsigned[@]}" >&2
+    fi
+    if ((${#broken[@]})); then
+      printf '\nerror: sbctl reports missing or invalid boot-chain EFI images; the host may not boot:\n' >&2
+      printf '  %s\n' "${broken[@]}" >&2
+      printf 'hint: rebuild them, or run sbctl remove-file PATH for one that was removed on purpose\n' >&2
+    fi
     return 1
   fi
   if ((status != 0)); then
@@ -895,7 +938,7 @@ sysup_backend_autoremove_safe() {
 }
 
 sysup_backend_autoremove() {
-  local mode="$1" listing
+  local mode="$1" listing status=0 ARCHUP_PM_ERRORS=""
   local -a orphans=()
 
   if ! listing=$(orphan_packages); then
@@ -921,6 +964,21 @@ sysup_backend_autoremove() {
     return 0
   fi
 
+  # A removal runs hooks like an upgrade does: removing a package with a kernel
+  # module or an initramfs hook rebuilds the initramfs or UKI.
+  ARCHUP_PM_ERRORS=$(archup_new_error_file) || return
+  archup_remove_orphans "${orphans[@]}" || status=$?
+  if ! archup_check_hooks 'the removal of orphaned packages'; then
+    ((status != 0)) || status=1
+  fi
+  rm -f -- "$ARCHUP_PM_ERRORS"
+  return "$status"
+}
+
+archup_remove_orphans() {
+  local listing pass
+  local -a orphans=("$@")
+
   # Removal runs through pacman as root even when yay is installed: orphans
   # need no build step, so there is no reason to involve the AUR user. -n drops
   # .pacsave copies of changed configuration files.
@@ -930,11 +988,11 @@ sysup_backend_autoremove() {
   # one layer and re-querying keeps -Qdt's optional-dependency protection. Each
   # pass removes at least one package, so the bound only guards a pacman that
   # keeps reporting orphans it does not remove.
-  local pass
   for ((pass = 1; pass <= ARCHUP_ORPHAN_PASSES; pass++)); do
     sysup_log "removing orphaned packages (${#orphans[@]})"
     printf '  %s\n' "${orphans[@]}"
-    sysup_run_as_root pacman -Rn "$ARCHUP_CONFIRMATION_ARG" -- "${orphans[@]}" || return
+    archup_run_captured sysup_run_as_root pacman -Rn "$ARCHUP_CONFIRMATION_ARG" -- \
+      "${orphans[@]}" || return
 
     if ! listing=$(orphan_packages); then
       printf 'error: could not list orphaned packages after removal\n' >&2
@@ -1043,15 +1101,10 @@ report_excluded_pending() {
 sysup_backend_upgrade() {
   local status=0 ARCHUP_PM_ERRORS
 
-  if [[ -n ${TMPDIR:-} ]]; then
-    ARCHUP_PM_ERRORS=$(mktemp -- "${TMPDIR%/}/sysup-stderr.XXXXXX") || return
-  else
-    ARCHUP_PM_ERRORS=$(mktemp) || return
-  fi
+  ARCHUP_PM_ERRORS=$(archup_new_error_file) || return
   archup_upgrade "$@" || status=$?
   archup_stop_build_agents
-  if archup_hook_failed; then
-    printf '\nerror: an install script or package hook failed during the upgrade (pacman: "command failed to execute correctly"); the initramfs, unified kernel image, or Secure Boot signatures may be stale\n' >&2
+  if ! archup_check_hooks 'the upgrade'; then
     ((status != 0)) || status=1
   fi
   rm -f -- "$ARCHUP_PM_ERRORS"
