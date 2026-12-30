@@ -42,9 +42,9 @@ ARCHUP_EXCLUDES=()
 # The dedicated build user to clean up after a cron run.
 ARCHUP_BUILD_USER=""
 
-# A file collecting the package manager's stderr during the upgrade, so a
-# failed install hook can be detected after a transaction pacman still calls
-# successful. Empty outside the upgrade.
+# A file collecting the package manager's stderr during the upgrade or the
+# removal of orphaned packages, so a failed install hook can be detected after a
+# transaction pacman still calls successful. Empty outside these two steps.
 ARCHUP_PM_ERRORS=""
 
 # What pacman prints when an install scriptlet or an ALPM hook (mkinitcpio, a

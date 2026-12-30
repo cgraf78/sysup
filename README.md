@@ -263,6 +263,10 @@ show these. An unattended run waits ten seconds for late crashes. A missing
 service gets up to fifty seconds to come back, one that is still starting up to
 five minutes.
 
+Each run compares with the state right before its own upgrade, so only the run
+that lost a service names it this way. If the service stays down or keeps
+crashing, later runs report it only when systemd lists it as failed.
+
 See [`docs/design.md`](docs/design.md) for the hook contract and detailed run
 ordering.
 
