@@ -580,3 +580,202 @@ sysup_restart_upgraded_services() {
     return "$discovery_status"
   fi
 }
+
+# Seconds between two looks at the services that ran before the upgrade, and
+# how many looks a missing one gets before it is reported. A restart returns
+# once a service has started; one that crashes on its new code often does so a
+# few seconds later. Overridable for tests.
+SYSUP_SETTLE_DELAY="${SYSUP_SETTLE_DELAY:-10}"
+SYSUP_SETTLE_LOOKS="${SYSUP_SETTLE_LOOKS:-5}"
+# The same for a unit that systemd is still working on, which can take minutes:
+# a database that recovers, a unit that waits for another one or for its own
+# old process to stop.
+SYSUP_PENDING_LOOKS="${SYSUP_PENDING_LOOKS:-30}"
+# How long, in seconds, a unit must have been up before the upgrade to be
+# missed after it. Services that leave when idle, jobs, and services that
+# restart by design are younger than that, whatever starts them.
+SYSUP_WATCHED_UPTIME="${SYSUP_WATCHED_UPTIME:-1800}"
+SYSUP_UPTIME_FILE="${SYSUP_UPTIME_FILE:-/proc/uptime}"
+
+# Print one "load|active|sub|enabled|restarts|since|job|triggers|id" line per unit
+# matching the arguments, in systemd's order: for plain names that is one line
+# per argument, in the given order, also for a unit that no longer exists. No
+# unit name can contain the separator, and a tab would lose empty fields.
+_sysup_unit_states() {
+  local listing line id="" load="" active="" sub="" enabled="" restarts="" since="" job="" triggers=""
+
+  listing="$(systemctl show --property=Id --property=LoadState \
+    --property=ActiveState --property=SubState --property=UnitFileState \
+    --property=NRestarts --property=ActiveEnterTimestampMonotonic \
+    --property=Job --property=TriggeredBy -- "$@" </dev/null)" || return
+  # Units are separated by an empty line; the added one ends the last unit.
+  while IFS= read -r line; do
+    case "$line" in
+      Id=*) id="${line#*=}" ;;
+      LoadState=*) load="${line#*=}" ;;
+      ActiveState=*) active="${line#*=}" ;;
+      SubState=*) sub="${line#*=}" ;;
+      UnitFileState=*) enabled="${line#*=}" ;;
+      NRestarts=*) restarts="${line#*=}" ;;
+      ActiveEnterTimestampMonotonic=*) since="${line#*=}" ;;
+      Job=*) job="${line#*=}" ;;
+      TriggeredBy=*) triggers="${line#*=}" ;;
+      "")
+        [[ -z "$id" ]] || printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$load" "$active" \
+          "$sub" "$enabled" "$restarts" "$since" "$job" "$triggers" "$id"
+        id="" load="" active="" sub="" enabled="" restarts="" since="" job="" triggers=""
+        ;;
+    esac
+  done <<<"$listing"$'\n'
+}
+
+# Print the enabled services, sockets, and timers that have been running for a
+# while: the ones this host is configured to keep running. "generated" is what
+# enables a unit made from an init script or a container file. Static and transient
+# units come and go with whatever starts them, and a session unit ends with its
+# session.
+sysup_enabled_running_units() {
+  local states active enabled since id age uptime=""
+
+  states="$(_sysup_unit_states '*.service' '*.socket' '*.timer')" || return
+  # Seconds since boot, on the clock systemd counts microseconds on, except
+  # that a suspended host adds to it: then a unit only seems older. A container
+  # can show its own uptime, and then a unit seems to come from the future.
+  # That, and no uptime at all, counts as old enough.
+  [[ ! -r "$SYSUP_UPTIME_FILE" ]] || read -r uptime _ <"$SYSUP_UPTIME_FILE" || true
+  uptime="${uptime%%.*}"
+  while IFS='|' read -r _ active _ enabled _ since _ _ id; do
+    [[ "$active" == active && "$enabled" =~ ^(enabled|enabled-runtime|generated)$ ]] || continue
+    ! sysup_session_critical_unit "$id" || continue
+    if [[ "$uptime" =~ ^[0-9]+$ && "$since" =~ ^[0-9]+$ ]]; then
+      age=$((uptime - since / 1000000))
+      ((age < 0 || age >= SYSUP_WATCHED_UPTIME)) || continue
+    fi
+    printf '%s\n' "$id"
+  done <<<"$states"
+}
+
+# Look at the named units: one line each, in the given order. Fails when the
+# answer does not have exactly one, because then no line can be trusted to
+# belong to its name.
+_sysup_look_at_units() {
+  local states
+  local -a lines=()
+
+  states="$(_sysup_unit_states "$@")" || return
+  [[ -z "$states" ]] || mapfile -t lines <<<"$states"
+  ((${#lines[@]} == $#)) || return 1
+  printf '%s\n' "$states"
+}
+
+# Compare two looks ("$1" the earlier one, or empty; "$2" the current one) at
+# the units named by the remaining arguments, and print "<kind>|unit: state" for
+# each one that is not back. The kind is `pending` for one that systemd is still
+# working on and that may only need more time, else `lost`.
+_sysup_lost_units() {
+  local previous="$1" current="$2" unit trigger looping
+  local load active sub restarts job triggers before
+  shift 2
+
+  # Both looks hold one line per unit in the same order, so the unit is the
+  # name that was asked for even where systemd now reports it under another.
+  while IFS='|' read -r load active sub _ restarts _ job triggers _ &&
+    IFS='|' read -r _ _ _ _ before _ <&3; do
+    unit="$1"
+    shift
+    if [[ "$load" == not-found ]]; then
+      # A process can outlive its unit file: nothing starts it at boot.
+      printf 'lost|%s: %s, but the unit no longer exists\n' "$unit" "$active"
+      continue
+    fi
+    # systemd restarted it by itself between the two looks.
+    looping=0
+    if [[ "$before" =~ ^[0-9]+$ && "$restarts" =~ ^[0-9]+$ ]]; then
+      looping=$((restarts > before))
+    fi
+    case "$active" in
+      active | reloading | refreshing)
+        ((looping == 0)) ||
+          printf 'lost|%s: keeps restarting (%s times so far)\n' "$unit" "$restarts"
+        ;;
+      activating | deactivating)
+        if ((looping)) || [[ "$sub" == auto-restart* ]]; then
+          printf 'lost|%s: %s (%s)\n' "$unit" "$active" "$sub"
+        else
+          printf 'pending|%s: %s (%s)\n' "$unit" "$active" "$sub"
+        fi
+        ;;
+      inactive)
+        # Waiting for its turn, for example behind a unit it is ordered after.
+        if [[ -n "$job" ]]; then
+          printf 'pending|%s: %s (%s)\n' "$unit" "$active" "$sub"
+          continue
+        fi
+        # A long job may end during the upgrade; its timer starts the next.
+        # Not so for a socket: docker behind an active docker.socket is down
+        # until someone connects, and its containers with it.
+        for trigger in $triggers; do
+          [[ "$trigger" == *.timer ]] || continue
+          ! systemctl is-active --quiet -- "$trigger" </dev/null || continue 2
+        done
+        printf 'lost|%s: %s (%s)\n' "$unit" "$active" "$sub"
+        ;;
+      *) printf 'lost|%s: %s (%s)\n' "$unit" "$active" "$sub" ;;
+    esac
+  done <<<"$current" 3<<<"${previous:-$current}"
+}
+
+# Print the units of one comparison ("$1") without their kind, one per line.
+_sysup_list_lost_units() {
+  local unit
+
+  while IFS='|' read -r _ unit; do
+    printf '  %s\n' "$unit"
+  done <<<"$1"
+}
+
+# Fail when one of the given units, which ran before the upgrade, does not run
+# any more. The list of failed units does not show that: a crashing service
+# with Restart= is "activating" between two attempts and never "failed", a
+# service whose dependency did not start is "inactive", and so is one that a
+# package script or a package removal stopped.
+sysup_report_lost_units() {
+  local current previous="" lost="" look settled=0
+
+  (($#)) || return 0
+  sysup_log "checking that the services running before the upgrade still run"
+
+  # An unattended run can wait to see a late crash; at a terminal only a
+  # missing service costs time.
+  if ((_SYSUP_CRON)); then
+    previous="$(_sysup_look_at_units "$@")" || previous=""
+    sleep "$SYSUP_SETTLE_DELAY"
+  fi
+  for ((look = 1; ; look++)); do
+    if ! current="$(_sysup_look_at_units "$@")"; then
+      printf 'error: could not query systemd; the services running before the upgrade are unverified\n' >&2
+      return 1
+    fi
+    lost="$(_sysup_lost_units "$previous" "$current" "$@")"
+    if [[ -z "$lost" ]]; then
+      printf 'ok: the services running before the upgrade still run\n'
+      return 0
+    fi
+    # Count from the last look at which systemd still worked on something: only
+    # then can what depends on it, or its second attempt, come up.
+    ((settled += 1))
+    [[ $'\n'"$lost" != *$'\npending|'* ]] || settled=0
+    ((settled < SYSUP_SETTLE_LOOKS && look < SYSUP_PENDING_LOOKS)) || break
+    # At a terminal this is the only sign of why the run does not end.
+    if ((look == 1)); then
+      printf 'waiting for:\n'
+      _sysup_list_lost_units "$lost"
+    fi
+    previous="$current"
+    sleep "$SYSUP_SETTLE_DELAY"
+  done
+
+  printf 'error: running before the upgrade but not now:\n' >&2
+  _sysup_list_lost_units "$lost" >&2
+  return 1
+}

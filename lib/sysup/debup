@@ -75,7 +75,8 @@ Default flow:
   5. run dpkg/apt, pending-config, and reboot-required checks
   6. restart services affected by upgraded packages, preferring needrestart
   7. optionally restart failed enabled units with --restart-failed
-  8. report failed systemd units when systemd is available
+  8. report failed systemd units, and services that ran before the upgrade
+     and do not run any more, when systemd is available
 
 Options:
   --full-upgrade                  use apt-get full-upgrade, allowing packages to

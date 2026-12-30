@@ -185,11 +185,13 @@ text.
    `systemd-fsck@`) is skipped without a deferral: it runs no old code, and
    restarting it would replay its stop action.
 6. With `--restart-failed`, restart failed enabled units.
-7. Repeat the deferred-restart reminder (below).
-8. Report failed systemd units.
+7. Compare the enabled services, sockets, and timers that ran right before the
+   upgrade with what runs now (below).
+8. Repeat the deferred-restart reminder (below).
+9. Report failed systemd units.
 
-Steps 4 through 8 each run rather than short-circuiting, and every one except
-the advisory reminder in step 7 contributes to the exit status, so one run
+Steps 4 through 9 each run rather than short-circuiting, and every one except
+the advisory reminder in step 8 contributes to the exit status, so one run
 surfaces every problem.
 
 Once the package-manager command starts, those follow-up steps also run after a
@@ -310,6 +312,38 @@ advisory, matching debup's reboot-required report, and a failure to record it
 is a warning rather than a failed run, and an unreadable record is never
 overwritten. Concurrent sysup runs could race on the rename; package-manager
 locks make overlapping upgrade runs unlikely, and the loser only warns.
+
+### Services that do not come back
+
+The failed-unit report cannot see every service an upgrade took down. A
+service with `Restart=` that crashes on its new code is `activating` between
+two attempts, one whose dependency did not start is `inactive`, and so is one
+that a package script or a package removal stopped. `needrestart` ignores the
+result of the restarts it makes. The driver therefore lists the enabled
+services, sockets, and timers that have been active for at least
+`SYSUP_WATCHED_UPTIME` seconds (default 1800) right before the upgrade
+(`sysup_enabled_running_units`) and fails the run when one of them is not back
+at the end (`sysup_report_lost_units`), naming its state. The age is what tells
+a daemon from a unit that comes and goes: a service that leaves when idle, a
+job, or a service that restarts by design. A run within that time after boot
+therefore watches nothing.
+
+A unit is back when it is active and systemd did not restart it by itself
+between two looks (`NRestarts`). A missing one gets `SYSUP_SETTLE_LOOKS` looks
+(default 5), `SYSUP_SETTLE_DELAY` seconds apart (default 10). Under `--cron`
+the first verdict also waits that long, because a service often crashes only
+seconds after a successful start; at a terminal a healthy host does not wait. A
+unit that systemd is still working on (starting, stopping, or queued behind
+another unit) without having to restart it gets `SYSUP_PENDING_LOOKS` looks
+(default 30, so five minutes), and the count for missing ones starts again after
+it.
+
+These are not reported: static and transient units, session-critical units,
+and an `inactive` job while its timer is active. An active socket is no excuse:
+Docker behind its socket is down, with its containers, until someone connects.
+A unit that no longer exists is reported once,
+by the run that lost it, also when its process still runs. When systemd cannot
+be queried before the upgrade, that is a warning; afterwards it fails the run.
 
 ## Detection
 
