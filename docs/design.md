@@ -75,7 +75,7 @@ Optional hooks, with defaults in `common.sh`:
 | `sysup_backend_exclude <pkg...>` | reject with status 2 (`debup`, `zypup`) | `archup` passes `--ignore=a,b` to the upgrade and skips rebuilding excluded packages; `dnfup` passes `--exclude=a,b` |
 | `sysup_backend_preamble` | no-op | `archup` lists foreign packages and `IgnorePkg`/`IgnoreGroup` entries; `debup` lists held packages; `dnfup` lists versionlocked and excluded packages; `zypup` lists package locks |
 | `sysup_backend_autoremove_safe <args...>` | allow no forwarded arguments | `archup` also allows `--confirm` and `--noconfirm` |
-| `sysup_backend_autoremove <apply\|report>` | no-op | `archup` removes `pacman -Qdtq` orphans; `debup` runs `apt-get --purge autoremove`; `dnfup` runs `dnf autoremove -y` and reports `dnf repoquery --unneeded`; `zypup` only lists `zypper packages --unneeded`, in both modes |
+| `sysup_backend_autoremove <apply\|report>` | no-op | `archup` removes `pacman -Qdtq` orphans; `debup` runs `apt-get autoremove`; `dnfup` runs `dnf autoremove -y` and reports `dnf repoquery --unneeded`; `zypup` only lists `zypper packages --unneeded`, in both modes |
 | `sysup_backend_checks <check-only>` | no-op | family-specific verification; `1` when no upgrade was requested, otherwise `0` |
 | `sysup_backend_check_service_restart <unit>` | allow every restart | `archup` defers `nvidia-persistenced` while the loaded NVIDIA driver differs from the installed one or the running kernel's module tree was replaced, and reports it unverified when either version cannot otherwise be read |
 | `sysup_backend_restart_services <pkg...>` | shared systemd restart | `debup` prefers `needrestart` |
@@ -430,8 +430,10 @@ Upgrade, as root, with `DEBIAN_FRONTEND=noninteractive`:
   shows up. A failed query is a warning.
 - `apt-get autoclean -y`, advisory — a failure to reclaim the cache must not
   cancel the checks and restarts that make the upgrade safe.
-- `apt-get --purge autoremove -y`, through the shared autoremove step above;
-  `--no-autoremove` reports the `--simulate` candidates instead.
+- `apt-get autoremove -y`, through the shared autoremove step above;
+  `--no-autoremove` reports the `--simulate` candidates instead. It does not
+  purge: the old version of a service that a metapackage moved on from is also
+  "no longer required", and its configuration is the administrator's work.
 
 Conffiles use `--force-confdef --force-confold`, so a package never silently
 replaces a locally modified config file. `NEEDRESTART_MODE=l` keeps

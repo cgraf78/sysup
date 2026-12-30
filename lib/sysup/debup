@@ -71,7 +71,7 @@ Default flow:
   2. warm sudo credentials
   3. update package lists and upgrade packages noninteractively, then report
      packages apt kept back
-  4. autoclean the package cache, then purge packages no longer required
+  4. autoclean the package cache, then remove packages no longer required
   5. run dpkg/apt, pending-config, and reboot-required checks
   6. restart services affected by upgraded packages, preferring needrestart
   7. optionally restart failed enabled units with --restart-failed
@@ -366,7 +366,7 @@ report_autoremovable() {
 
   sysup_log "packages no longer required"
   printf '%s\n' "$output"
-  printf '\nhint: run sysup without --no-autoremove to purge them\n'
+  printf '\nhint: run sysup without --no-autoremove to remove them\n'
 }
 
 # ---------------------------------------------------------------------------
@@ -473,17 +473,20 @@ sysup_backend_checks() {
   return "$status"
 }
 
-# Purge rather than remove: these are dependencies nothing asked for directly,
-# so their leftover config has no owner. APT's own kernel protection
-# (APT::NeverAutoRemove) keeps the running and newest kernels.
+# Remove rather than purge. Nothing asked for these packages directly, yet the
+# host may have been using them: when a metapackage moves to a new version, the
+# old version of the service becomes unneeded, and its /etc files hold what the
+# administrator wrote. Purging would delete them, and with some packages their
+# data. APT's own kernel protection (APT::NeverAutoRemove) keeps the running and
+# newest kernels.
 sysup_backend_autoremove() {
   if [[ "$1" == report ]]; then
     report_autoremovable
     return
   fi
 
-  sysup_log "purging packages no longer required"
-  debup_apt_get --purge autoremove -y
+  sysup_log "removing packages no longer required"
+  debup_apt_get autoremove -y
 }
 
 # needrestart is the canonical Debian answer here: it inspects running processes
