@@ -16,7 +16,9 @@ functions and shell state from reaching another.
   package-manager lock detection and waits, and `--cron`: the root check, a
   scheduled shutdown, a busy lock held by a background process, the shutdown
   inhibitor (a fake `systemd-inhibit`), stdin, each condition that prints the
-  buffer, a silent no-op, and the state files.
+  buffer, a silent no-op, and the state files. It also covers services that ran
+  before the upgrade and do not come back, with a fake `systemctl` that answers
+  as the real one does.
 - `archup-test` covers package-manager argument policy, AUR membership and
   rebuild decisions, orphan removal, missing-library failures, package
   snapshots, service restarts, persistent deferred-restart reminders, partial

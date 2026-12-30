@@ -292,7 +292,8 @@ Default flow:
      report whether the running kernel needs a reboot
   7. restart active services shipped by packages upgraded or rebuilt in this run
   8. optionally restart failed enabled units with --restart-failed
-  9. report failed systemd units when systemd is available
+  9. report failed systemd units, and services that ran before the upgrade
+     and do not run any more, when systemd is available
 
 Options:
   --exclude=PKG[,PKG...]          filter these packages with --ignore (globs
