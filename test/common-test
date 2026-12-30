@@ -178,6 +178,13 @@ _common_alive() {
   kill -0 "$1" 2>/dev/null
 }
 
+# Like _common_alive for a process that this suite is no parent of. In a
+# container whose PID 1 reaps nothing, it stays a zombie after its end.
+_common_orphan_alive() {
+  _common_alive "$1" || return
+  [[ "$(cat "/proc/$1/stat" 2>/dev/null)" != *') Z '* ]]
+}
+
 echo "=== common: test folder ==="
 
 # The sudo keeper is stopped right after its start in some cases below. Bash can
@@ -1164,7 +1171,7 @@ chmod +x "$fast_sleep/sleep"
 ' _ "$REPO_ROOT" "$inhibit_pid_file" || true
 } 2>/dev/null
 inhibit_pid=$(cat "$inhibit_pid_file")
-if [[ -n "$inhibit_pid" ]] && _common_poll "! kill -0 $inhibit_pid 2>/dev/null" 10; then
+if [[ -n "$inhibit_pid" ]] && _common_poll "! _common_orphan_alive $inhibit_pid" 10; then
   _pass "common cron: the inhibitor ends by itself after a killed run"
 else
   _fail "common cron: the inhibitor ends by itself after a killed run (pid: $inhibit_pid)"
