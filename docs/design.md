@@ -75,10 +75,11 @@ Optional hooks, with defaults in `common.sh`:
 | `sysup_backend_exclude <pkg...>` | reject with status 2 (`debup`, `zypup`) | `archup` passes `--ignore=a,b` to the upgrade and skips rebuilding excluded packages; `dnfup` passes `--exclude=a,b` |
 | `sysup_backend_preamble` | no-op | `archup` lists foreign packages and `IgnorePkg`/`IgnoreGroup` entries; `debup` lists held packages; `dnfup` lists versionlocked and excluded packages; `zypup` lists package locks |
 | `sysup_backend_autoremove_safe <args...>` | allow no forwarded arguments | `archup` also allows `--confirm` and `--noconfirm` |
-| `sysup_backend_autoremove <apply\|report>` | no-op | `archup` removes `pacman -Qdtq` orphans; `debup` runs `apt-get --purge autoremove`; `dnfup` runs `dnf autoremove -y` and reports `dnf repoquery --unneeded`; `zypup` only lists `zypper packages --unneeded`, in both modes |
+| `sysup_backend_autoremove <apply\|report>` | no-op | `archup` removes `pacman -Qdtq` orphans; `debup` runs `apt-get autoremove`; `dnfup` runs `dnf autoremove -y` and reports `dnf repoquery --unneeded`; `zypup` only lists `zypper packages --unneeded`, in both modes |
 | `sysup_backend_checks <check-only>` | no-op | family-specific verification; `1` when no upgrade was requested, otherwise `0` |
 | `sysup_backend_check_service_restart <unit>` | allow every restart | `archup` defers `nvidia-persistenced` while the loaded NVIDIA driver differs from the installed one or the running kernel's module tree was replaced, and reports it unverified when either version cannot otherwise be read |
 | `sysup_backend_restart_services <pkg...>` | shared systemd restart | `debup` prefers `needrestart` |
+| `sysup_backend_pending_updates` | keep the `excluded-pending` keys as recorded | `archup` prints the updates the sync databases offer, so that saving the notices of a `--cron` run drops keys that a manual run resolved meanwhile |
 
 `sysup_backend_check_service_restart` returns 0 to allow a restart, 1 to defer
 it, or another status to mark service restarts unverified, which fails the run.
@@ -184,11 +185,13 @@ text.
    `systemd-fsck@`) is skipped without a deferral: it runs no old code, and
    restarting it would replay its stop action.
 6. With `--restart-failed`, restart failed enabled units.
-7. Repeat the deferred-restart reminder (below).
-8. Report failed systemd units.
+7. Compare the enabled services, sockets, and timers that ran right before the
+   upgrade with what runs now (below).
+8. Repeat the deferred-restart reminder (below).
+9. Report failed systemd units.
 
-Steps 4 through 8 each run rather than short-circuiting, and every one except
-the advisory reminder in step 7 contributes to the exit status, so one run
+Steps 4 through 9 each run rather than short-circuiting, and every one except
+the advisory reminder in step 8 contributes to the exit status, so one run
 surfaces every problem.
 
 Once the package-manager command starts, those follow-up steps also run after a
@@ -240,7 +243,9 @@ through `_sysup_cron`; with `--help` it prints help directly instead. In order:
    `SYSUP_STATE_DIR/last-cron` holds `time=<epoch>`, `status=<n>`, and
    `changed=yes|no`. A run that is not `--check-only` and reached the checks
    also replaces `SYSUP_STATE_DIR/cron-notices` with its standing-notice
-   keys (every kind except `warning`, `excluded-pending` included). Each
+   keys (every kind except `warning`, `excluded-pending` included). A manual
+   Arch upgrade brings the `excluded-pending` keys in that file up to date and
+   leaves the others alone (`sysup_reconcile_excluded_pending`). Each
    file is replaced by a rename, and a failure to write one is a warning
    printed outside the buffer.
 
@@ -307,6 +312,38 @@ advisory, matching debup's reboot-required report, and a failure to record it
 is a warning rather than a failed run, and an unreadable record is never
 overwritten. Concurrent sysup runs could race on the rename; package-manager
 locks make overlapping upgrade runs unlikely, and the loser only warns.
+
+### Services that do not come back
+
+The failed-unit report cannot see every service an upgrade took down. A
+service with `Restart=` that crashes on its new code is `activating` between
+two attempts, one whose dependency did not start is `inactive`, and so is one
+that a package script or a package removal stopped. `needrestart` ignores the
+result of the restarts it makes. The driver therefore lists the enabled
+services, sockets, and timers that have been active for at least
+`SYSUP_WATCHED_UPTIME` seconds (default 1800) right before the upgrade
+(`sysup_enabled_running_units`) and fails the run when one of them is not back
+at the end (`sysup_report_lost_units`), naming its state. The age is what tells
+a daemon from a unit that comes and goes: a service that leaves when idle, a
+job, or a service that restarts by design. A run within that time after boot
+therefore watches nothing.
+
+A unit is back when it is active and systemd did not restart it by itself
+between two looks (`NRestarts`). A missing one gets `SYSUP_SETTLE_LOOKS` looks
+(default 5), `SYSUP_SETTLE_DELAY` seconds apart (default 10). Under `--cron`
+the first verdict also waits that long, because a service often crashes only
+seconds after a successful start; at a terminal a healthy host does not wait. A
+unit that systemd is still working on (starting, stopping, or queued behind
+another unit) without having to restart it gets `SYSUP_PENDING_LOOKS` looks
+(default 30, so five minutes), and the count for missing ones starts again after
+it.
+
+These are not reported: static and transient units, session-critical units,
+and an `inactive` job while its timer is active. An active socket is no excuse:
+Docker behind its socket is down, with its containers, until someone connects.
+A unit that no longer exists is reported once,
+by the run that lost it, also when its process still runs. When systemd cannot
+be queried before the upgrade, that is a warning; afterwards it fails the run.
 
 ## Detection
 
@@ -435,8 +472,10 @@ Upgrade, as root, with `DEBIAN_FRONTEND=noninteractive`:
   shows up. A failed query is a warning.
 - `apt-get autoclean -y`, advisory — a failure to reclaim the cache must not
   cancel the checks and restarts that make the upgrade safe.
-- `apt-get --purge autoremove -y`, through the shared autoremove step above;
-  `--no-autoremove` reports the `--simulate` candidates instead.
+- `apt-get autoremove -y`, through the shared autoremove step above;
+  `--no-autoremove` reports the `--simulate` candidates instead. It does not
+  purge: the old version of a service that a metapackage moved on from is also
+  "no longer required", and its configuration is the administrator's work.
 
 Conffiles use `--force-confdef --force-confold`, so a package never silently
 replaces a locally modified config file. `NEEDRESTART_MODE=l` keeps

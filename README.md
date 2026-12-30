@@ -179,8 +179,8 @@ with `gpgconf --kill all`.
 The Debian backend runs `apt-get update`, then
 `apt-get --with-new-pkgs upgrade -y`. This permits new dependencies without
 removing installed packages. `--full-upgrade` permits dependency-driven
-removals. After a successful upgrade, `apt-get --purge autoremove` removes
-packages no longer required. Neither step performs a release upgrade or edits
+removals. After a successful upgrade, `apt-get autoremove` removes
+packages no longer required and keeps their configuration files. Neither step performs a release upgrade or edits
 APT sources.
 
 It keeps locally modified conffiles, retries transient package-index failures,
@@ -255,6 +255,14 @@ systemd, or systemd installed but not running as the init system (a container
 or chroot), is a supported no-op; an unreachable or failed systemd query is an
 error rather than being mistaken for a healthy empty result.
 
+At the end, every enabled service, socket, and timer that had been up for half
+an hour before the upgrade must still run. One that crashes in a loop, stayed
+down because of a dependency, or was stopped or removed by a package fails the
+run and is named with its state; systemd's own list of failed units does not
+show these. An unattended run waits ten seconds for late crashes. A missing
+service gets up to fifty seconds to come back, one that is still starting up to
+five minutes.
+
 See [`docs/design.md`](docs/design.md) for the hook contract and detailed run
 ordering.
 
@@ -299,8 +307,8 @@ needs a zypper with `needs-rebooting`. systemd integration is used when
 `systemctl` is available and systemd is the running init
 (`/run/systemd/system` exists); recording deferred
 restarts also uses `install` and `mktemp`. `--cron` needs Bash 4.1 or newer,
-`flock`, `date`, and, when present, `systemd-inhibit`. The Arch upgrade uses
-`mkfifo` to capture hook errors and checks boot signatures where `sbctl` is
+`flock`, `date`, and, when present, `systemd-inhibit`. The Arch upgrade
+uses `tee` to capture hook errors and checks boot signatures where `sbctl` is
 installed.
 
 The dispatcher and OS detection remain compatible with Bash 3.2 so an

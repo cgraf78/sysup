@@ -469,14 +469,17 @@ _assert_contains "debup autoremove: report mode lists removable packages" \
   "old-kernel" "$result"
 _assert_contains "debup autoremove: report mode points at the opt-out flag" \
   "without --no-autoremove" "$result"
-_assert_not_contains "debup autoremove: report mode does not purge" \
-  "--purge autoremove" "$apt_log"
+_assert_not_contains "debup autoremove: report mode does not remove" \
+  "autoremove -y" "$apt_log"
 
 _debup_reset
 sysup_backend_autoremove apply >/dev/null 2>&1
 apt_log=$(cat "$DEBUP_APT_LOG")
-_assert_contains "debup autoremove: apply mode purges removable packages" \
-  "--purge autoremove -y" "$apt_log"
+_assert_contains "debup autoremove: apply mode removes removable packages" \
+  "autoremove -y" "$apt_log"
+# Their configuration may be the administrator's work.
+_assert_not_contains "debup autoremove: apply mode keeps their configuration files" \
+  "purge" "$apt_log"
 _assert_not_contains "debup autoremove: apply mode skips the simulated report" \
   "--simulate" "$apt_log"
 
@@ -486,7 +489,7 @@ set +e
 sysup_backend_autoremove apply >/dev/null 2>&1
 status=$?
 set -e
-_assert_eq "debup autoremove: a purge failure is returned" "6" "$status"
+_assert_eq "debup autoremove: a removal failure is returned" "6" "$status"
 
 echo ""
 echo "=== debup: post-upgrade checks ==="
@@ -942,16 +945,16 @@ _debup_reset
 DEBUP_MOCK_INSTALLED="ii base 1.0"
 _debup_main
 apt_log=$(cat "$DEBUP_APT_LOG")
-_assert_contains "debup main: purges unused packages by default" \
-  "--purge autoremove -y" "$apt_log"
+_assert_contains "debup main: removes unused packages by default" \
+  "autoremove -y" "$apt_log"
 
 _debup_reset
 DEBUP_MOCK_INSTALLED="ii base 1.0"
 DEBUP_MOCK_AUTOREMOVE="stale-lib"
 _debup_main --no-autoremove
 apt_log=$(cat "$DEBUP_APT_LOG")
-_assert_not_contains "debup main: --no-autoremove does not purge" \
-  "--purge autoremove" "$apt_log"
+_assert_not_contains "debup main: --no-autoremove does not remove" \
+  "autoremove -y" "$apt_log"
 _assert_contains "debup main: --no-autoremove still reports removable packages" \
   "stale-lib" "$DEBUP_RESULT"
 
@@ -966,15 +969,15 @@ _assert_not_contains "debup main: --autoremove never reaches apt-get upgrade" \
 _debup_reset
 DEBUP_MOCK_INSTALLED="ii base 1.0"
 _debup_main --check-only
-_assert_not_contains "debup main: --check-only never purges" \
+_assert_not_contains "debup main: --check-only never removes packages" \
   "autoremove" "$(cat "$DEBUP_APT_LOG")"
 
 _debup_reset
 DEBUP_MOCK_INSTALLED="ii base 1.0"
 DEBUP_MOCK_AUTOREMOVE_STATUS=6
 _debup_main
-_assert_eq "debup main: a purge failure fails the run" "1" "$DEBUP_STATUS"
-_assert_contains "debup main: a purge failure still runs the integrity checks" \
+_assert_eq "debup main: a removal failure fails the run" "1" "$DEBUP_STATUS"
+_assert_contains "debup main: a removal failure still runs the integrity checks" \
   "checking dpkg and apt integrity" "$DEBUP_RESULT"
 
 _debup_reset
@@ -982,7 +985,7 @@ DEBUP_MOCK_INSTALLED="ii base 1.0"
 DEBUP_MOCK_UPGRADE_STATUS=100
 _debup_main
 _assert_eq "debup main: a failed upgrade keeps its own status" "100" "$DEBUP_STATUS"
-_assert_not_contains "debup main: never purges after a failed upgrade" \
+_assert_not_contains "debup main: never removes packages after a failed upgrade" \
   "autoremove" "$(cat "$DEBUP_APT_LOG")"
 
 # Both direct modes and apt configuration overrides affect only the upgrade
@@ -993,7 +996,7 @@ for custom_arg in --simulate --download-only --assume-no; do
   DEBUP_MOCK_KEPT_BACK="pending-lib"
   _debup_main -- "$custom_arg"
   _assert_not_contains "debup autoremove: skips removal for $custom_arg" \
-    "--purge autoremove" "$(cat "$DEBUP_APT_LOG")"
+    "autoremove" "$(cat "$DEBUP_APT_LOG")"
   _assert_not_contains "debup kept back: skips the default-host query for $custom_arg" \
     "full-upgrade" "$(cat "$DEBUP_APT_LOG")"
 done
@@ -1003,7 +1006,7 @@ for custom_option in APT::Get::Simulate=true Dir=/synthetic-root; do
   DEBUP_MOCK_KEPT_BACK="pending-lib"
   _debup_main -- -o "$custom_option"
   _assert_not_contains "debup autoremove: skips removal for $custom_option" \
-    "--purge autoremove" "$(cat "$DEBUP_APT_LOG")"
+    "autoremove" "$(cat "$DEBUP_APT_LOG")"
   _assert_not_contains "debup kept back: skips the default-host query for $custom_option" \
     "full-upgrade" "$(cat "$DEBUP_APT_LOG")"
 done
@@ -1257,5 +1260,32 @@ _assert_contains "debup exclude: says the backend cannot exclude" \
 _assert_eq "debup exclude: rejected before anything runs" \
   "" "$(cat "$DEBUP_APT_LOG")$(cat "$DEBUP_DPKG_QUERY_ARGS_LOG")"
 _SYSUP_NOTICE_FILE=""
+
+echo ""
+echo "=== debup: failures only the exit status reports ==="
+
+_debup_reset
+_debup_install_needrestart
+# shellcheck disable=SC2034 # read by the sourced debup under test.
+DEBUP_NEEDRESTART="$DEBUP_MOCK_BIN/needrestart"
+DEBUP_MOCK_NEEDRESTART_STATUS=1
+status=0
+sysup_backend_restart_services openssh-server >/dev/null 2>&1 || status=$?
+_assert_eq "debup restart: a failed needrestart fails the step" "1" "$status"
+
+_debup_reset
+sysup_backend_parse_arg --full-upgrade
+DEBUP_MOCK_UPGRADE_STATUS=42
+status=0
+sysup_backend_upgrade >/dev/null 2>&1 || status=$?
+_assert_eq "debup upgrade: propagates a full-upgrade failure" "42" "$status"
+
+# 2 is an ABI-compatible kernel upgrade: a security fix that needs a reboot.
+_debup_reset
+_debup_install_needrestart
+DEBUP_MOCK_NEEDRESTART_OUTPUT='NEEDRESTART-KSTA: 2'
+result=$(report_pending_state 2>&1)
+_assert_contains "debup reboot: an ABI-compatible kernel upgrade needs a reboot" \
+  "reboot required to complete" "$result"
 
 _test_summary
