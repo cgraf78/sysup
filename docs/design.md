@@ -205,6 +205,23 @@ package-manager status.
 `sysup_main` removes `--cron` from the words before `--` and runs the rest
 through `_sysup_cron`; with `--help` it prints help directly instead. In order:
 
+0. As root, with systemd running and no shutdown scheduled, the run re-execs
+   itself in its own systemd scope (`sysup-cron-<pid>.scope`, collected)
+   before anything else. The upgrade can restart the cron daemon itself,
+   and inside cron's unit that restart tears down the job's cgroup and,
+   with `PrivateTmp`, deletes the private `/tmp` holding the run's
+   snapshots. The scope escapes the cgroup and inherits environment,
+   working directory, umask, and descriptors; a private mount namespace
+   entered on the way unmounts any systemd-private `/tmp` and `/var/tmp`,
+   revealing the system directories. A transient service would escape
+   both too, but its clean environment drops variables such as
+   `SYSUP_ARCH_USER`, and needrestart would restart it mid-run; a scope is
+   not restartable. The `SYSUP_CRON_SCOPE` marker names the unit and is
+   validated against the process's cgroup, so a stale marker cannot skip
+   the escape and the escaped run never re-execs. Without systemd or
+   `systemd-run` the run proceeds in place. There is no fallback once the
+   scope launches: its status is the run's, and retrying could upgrade
+   twice.
 1. Non-root (`sysup_is_root`, replaceable for tests) exits 2 before anything
    else runs.
 2. When `SYSUP_SHUTDOWN_SCHEDULED_FILE` (`/run/systemd/shutdown/scheduled`)
