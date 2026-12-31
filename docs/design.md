@@ -206,14 +206,16 @@ package-manager status.
 through `_sysup_cron`; with `--help` it prints help directly instead. In order:
 
 0. As root, with systemd running and no shutdown scheduled, the run re-execs
-   itself in its own systemd scope (`sysup-cron-<pid>.scope`, collected)
+   itself in its own systemd scope (`sysup-cron-<pid>-<random>.scope`, collected)
    before anything else. The upgrade can restart the cron daemon itself,
    and inside cron's unit that restart tears down the job's cgroup and,
    with `PrivateTmp`, deletes the private `/tmp` holding the run's
    snapshots. The scope escapes the cgroup and inherits environment,
-   working directory, umask, and descriptors; a private mount namespace
-   entered on the way unmounts any systemd-private `/tmp` and `/var/tmp`,
-   revealing the system directories. A transient service would escape
+   working directory, umask, and descriptors; when mountinfo shows a
+   systemd-private `/tmp` or `/var/tmp`, a private mount namespace entered
+   on the way unmounts it, revealing the system directory. A probe scope
+   runs the exact launch chain first, so a refused namespace or scope
+   falls back to running in place instead of losing the night's run. A transient service would escape
    both too, but its clean environment drops variables such as
    `SYSUP_ARCH_USER`, and needrestart would restart it mid-run; a scope is
    not restartable. The `SYSUP_CRON_SCOPE` marker names the unit and is

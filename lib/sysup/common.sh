@@ -518,6 +518,9 @@ SYSUP_SYSTEMD_RUN="${SYSUP_SYSTEMD_RUN:-systemd-run}"
 # This process's cgroup membership, read to validate the scope marker.
 # Overridable for tests.
 SYSUP_CGROUP_FILE="${SYSUP_CGROUP_FILE:-/proc/self/cgroup}"
+# This process's mount table, read to find a systemd-private /tmp.
+# Overridable for tests, which must never unmount the host's.
+SYSUP_MOUNTINFO_FILE="${SYSUP_MOUNTINFO_FILE:-/proc/self/mountinfo}"
 
 # Set for the duration of a --cron run; steps that behave differently
 # unattended (the shutdown inhibitor) read it.
@@ -555,7 +558,9 @@ sysup_is_root() {
 # clean environment drops SYSUP_ARCH_USER and friends, and needrestart
 # would restart the service mid-run; a scope is not restartable and
 # inherits environment, working directory, umask, and descriptors, so the
-# buffered cron report and the exit status are unchanged.
+# exit status is unchanged. The buffered report still prints to cron's
+# pipe: if the daemon dies for good, that mail can be lost even though
+# the run completes and its state is saved.
 #
 # Every precondition is checked before launching, including a probe scope
 # that proves the manager will start one; a failed probe runs in place.
@@ -569,45 +574,47 @@ sysup_is_root() {
 # never re-execs again. Non-root and shutdown-scheduled runs are left to
 # _sysup_cron, which reports them without starting a unit.
 _sysup_cron_reexec() {
-  local backend="$_SYSUP_BACKEND_PATH" unit
-  local -a command=() expand=()
+  local backend="$_SYSUP_BACKEND_PATH" unit root mountpoint
+  local -a command=() expand=() prefix=()
+  local -A private_tmp=()
 
   sysup_is_root || return 0
   [[ ! -e "$SYSUP_SHUTDOWN_SCHEDULED_FILE" ]] || return 0
   [[ -n "$backend" && -x "$backend" ]] || return 0
   sysup_systemd_running || return 0
   command -v "$SYSUP_SYSTEMD_RUN" >/dev/null 2>&1 || return 0
-  if [[ -n "${SYSUP_CRON_SCOPE:-}" ]]; then
-    # Already escaped, or the cgroup cannot be read to prove otherwise:
-    # either way, never spawn units in a loop.
-    [[ -r "$SYSUP_CGROUP_FILE" ]] || return 0
-    grep -qF -- "/$SYSUP_CRON_SCOPE" "$SYSUP_CGROUP_FILE" 2>/dev/null &&
-      return 0
-  fi
-
-  # Prove the manager starts scopes before committing to one: a launch
-  # failure after this point would lose the night's run entirely, while
-  # running in place is the pre-existing behavior. The probe also settles
-  # --expand-environment: systemd 258 expands $VAR in command arguments
-  # by default, which would mangle the wrapper and forwarded arguments,
-  # but the flag itself only exists from systemd 254, where expansion
-  # was still off by default for scopes.
-  if "$SYSUP_SYSTEMD_RUN" --scope --quiet --collect \
-    --unit="sysup-cron-probe-$$-$RANDOM.scope" \
-    --expand-environment=no -- true >/dev/null 2>&1; then
-    expand=(--expand-environment=no)
-  elif ! "$SYSUP_SYSTEMD_RUN" --scope --quiet --collect \
-    --unit="sysup-cron-probe-$$-$RANDOM.scope" \
-    -- true >/dev/null 2>&1; then
+  if [[ "${SYSUP_CRON_SCOPE:-}" =~ ^sysup-cron-[0-9]+-[0-9]+\.scope$ ]] &&
+    [[ -r "$SYSUP_CGROUP_FILE" ]] &&
+    grep -qF -- "/$SYSUP_CRON_SCOPE" "$SYSUP_CGROUP_FILE" 2>/dev/null; then
+    # Already escaped. A marker that is not a scope this code minted, or
+    # that names no cgroup this process is in, is stale and ignored.
     return 0
   fi
 
+  # Only enter a mount namespace when a private /tmp actually needs
+  # undoing: with PrivateTmp off it would be pure risk, and the private
+  # mount cannot appear after the job starts.
+  if [[ -r "$SYSUP_MOUNTINFO_FILE" ]]; then
+    while read -r _ _ _ root mountpoint _; do
+      case "$mountpoint" in
+        /tmp | /var/tmp)
+          case "$root" in
+            *systemd-private*) private_tmp["$mountpoint"]=1 ;;
+            *) unset "private_tmp[$mountpoint]" ;;
+          esac
+          ;;
+      esac
+    done <"$SYSUP_MOUNTINFO_FILE"
+  fi
+
   unit="sysup-cron-$$-$RANDOM.scope"
-  command=(env "SYSUP_CRON_SCOPE=$unit")
-  if command -v unshare >/dev/null 2>&1; then
+  prefix=(env "SYSUP_CRON_SCOPE=$unit")
+  if ((${#private_tmp[@]})) && command -v unshare >/dev/null 2>&1; then
     # The wrapper expands its positional parameters in its own shell.
+    # +u: an inherited nounset kills empty-array expansion before Bash
+    # 4.4, and --cron supports 4.1.
     # shellcheck disable=SC2016
-    command+=(unshare --mount --propagation private "$BASH" -c '
+    prefix+=(unshare --mount --propagation private "$BASH" +u -c '
       declare -A private_tmp=()
       while read -r _ _ _ root mountpoint _; do
         case "$mountpoint" in
@@ -618,7 +625,7 @@ _sysup_cron_reexec() {
             esac
             ;;
         esac
-      done </proc/self/mountinfo
+      done <"${SYSUP_MOUNTINFO_FILE:-/proc/self/mountinfo}"
       for mountpoint in "${!private_tmp[@]}"; do
         umount -- "$mountpoint" 2>/dev/null ||
           printf "warning: could not unmount the private %s; a cron restart may interrupt this run\n" \
@@ -627,7 +634,24 @@ _sysup_cron_reexec() {
       exec "$@"
     ' sysup-cron-scope)
   fi
-  command+=("$backend" --cron "$@")
+  command=("${prefix[@]}" "$backend" --cron "$@")
+
+  # Prove the exact launch chain works before committing to it: a launch
+  # failure after this point would lose the night's run entirely, while
+  # running in place is the pre-existing behavior. The probe also settles
+  # --expand-environment: systemd 258 expands $VAR in command arguments
+  # by default, which would mangle the wrapper and forwarded arguments,
+  # but the flag itself only exists from systemd 254, where expansion
+  # was still off by default for scopes.
+  if "$SYSUP_SYSTEMD_RUN" --scope --quiet --collect \
+    --unit="sysup-cron-probe-$$-$RANDOM.scope" \
+    --expand-environment=no -- "${prefix[@]}" true >/dev/null 2>&1; then
+    expand=(--expand-environment=no)
+  elif ! "$SYSUP_SYSTEMD_RUN" --scope --quiet --collect \
+    --unit="sysup-cron-probe-$$-$RANDOM.scope" \
+    -- "${prefix[@]}" true >/dev/null 2>&1; then
+    return 0
+  fi
 
   exec "$SYSUP_SYSTEMD_RUN" --scope --quiet --collect \
     --unit="$unit" --description="sysup --cron" \
