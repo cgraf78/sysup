@@ -1069,6 +1069,167 @@ _common_main --cron -- --cron
 _assert_eq "common cron: --cron after -- is a package-manager argument" \
   "--cron" "$(cat "$COMMON_UPGRADE_LOG")"
 
+# The scope re-exec: a fake systemd-run records its arguments, publishes
+# the unit in a cgroup fixture the way the manager would, and execs the
+# command; a fake unshare just execs, so the mount-namespace wrapper runs
+# against this host's real mountinfo. The fake backend records what the
+# re-execed run saw and exits with a chosen status.
+COMMON_SCOPE_LOG="$(_tmpdir)/scope.log"
+COMMON_BACKEND_LOG="$(_tmpdir)/backend.log"
+COMMON_CGROUP_FILE="$(_tmpdir)/cgroup"
+export COMMON_SCOPE_LOG COMMON_BACKEND_LOG COMMON_CGROUP_FILE
+export COMMON_BACKEND_STATUS=0
+export COMMON_SCOPE_FAIL=0 COMMON_SCOPE_FAIL_EXPAND=0
+cat >"$COMMON_MOCK_BIN/systemd-run" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >>"$COMMON_SCOPE_LOG"
+((COMMON_SCOPE_FAIL == 0)) || exit 1
+if ((COMMON_SCOPE_FAIL_EXPAND)); then
+  for arg in "$@"; do
+    [[ "$arg" != --expand-environment=* ]] || exit 1
+  done
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --unit=*) printf '0::/system.slice/%s\n' "${arg#--unit=}" >"$COMMON_CGROUP_FILE" ;;
+  esac
+done
+while [[ "${1:-}" != -- ]]; do shift; done
+shift
+exec "$@"
+EOF
+cat >"$COMMON_MOCK_BIN/unshare" <<'EOF'
+#!/usr/bin/env bash
+while [[ "${1:-}" == --* ]]; do
+  [[ "$1" != --propagation ]] || shift
+  shift
+done
+exec "$@"
+EOF
+chmod +x "$COMMON_MOCK_BIN/systemd-run" "$COMMON_MOCK_BIN/unshare"
+COMMON_FAKE_LIB="$(_tmpdir)/lib"
+mkdir -p "$COMMON_FAKE_LIB"
+cat >"$COMMON_FAKE_LIB/fakeup" <<'EOF'
+#!/usr/bin/env bash
+printf 'args=%s\n' "$*"
+printf 'marker=%s\n' "${SYSUP_CRON_SCOPE:-}"
+printf 'arch_user=%s\n' "${SYSUP_ARCH_USER:-}"
+printf '%s\n' "$*" >>"$COMMON_BACKEND_LOG"
+exit "$COMMON_BACKEND_STATUS"
+EOF
+chmod +x "$COMMON_FAKE_LIB/fakeup"
+saved_backend_path="$_SYSUP_BACKEND_PATH"
+# shellcheck disable=SC2034 # read by the sourced common.sh under test.
+_SYSUP_BACKEND_PATH="$COMMON_FAKE_LIB/fakeup"
+SYSUP_CGROUP_FILE="$COMMON_CGROUP_FILE"
+unset SYSUP_CRON_SCOPE
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+: >"$COMMON_BACKEND_LOG"
+: >"$COMMON_CGROUP_FILE"
+COMMON_BACKEND_STATUS=7
+# shellcheck disable=SC2016 # the literal $SYSUP_TEST is the point.
+SYSUP_ARCH_USER=aurbuild _common_main --cron --exclude=pkg-a -- --confirm '$SYSUP_TEST'
+_assert_eq "common cron scope: the re-execed status is the run's" \
+  "7" "$COMMON_STATUS"
+_assert_contains "common cron scope: runs as a collected scope" \
+  "--scope" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_contains "common cron scope: the unit is collected" \
+  "--collect" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_contains "common cron scope: argument expansion is off" \
+  "--expand-environment=no" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_contains "common cron scope: a probe scope runs first" \
+  "sysup-cron-probe-" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_eq "common cron scope: arguments survive, -- and \$ included" \
+  "--cron --exclude=pkg-a -- --confirm \$SYSUP_TEST" "$(cat "$COMMON_BACKEND_LOG")"
+_assert_contains "common cron scope: environment is inherited" \
+  "arch_user=aurbuild" "$COMMON_RESULT"
+_assert_contains "common cron scope: the marker names the unit" \
+  "marker=sysup-cron-" "$COMMON_RESULT"
+_assert_eq "common cron scope: the upgrade runs once, in the scope" \
+  "" "$(cat "$COMMON_UPGRADE_LOG")"
+COMMON_BACKEND_STATUS=0
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+printf '0::/system.slice/sysup-cron-1.scope\n' >"$COMMON_CGROUP_FILE"
+SYSUP_CRON_SCOPE=sysup-cron-1.scope _common_main --cron
+_assert_eq "common cron scope: a valid marker does not re-exec" \
+  "" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_eq "common cron scope: the escaped run proceeds in place" \
+  "0" "$COMMON_STATUS"
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+: >"$COMMON_BACKEND_LOG"
+: >"$COMMON_CGROUP_FILE"
+SYSUP_CRON_SCOPE=sysup-cron-stale.scope _common_main --cron
+_assert_contains "common cron scope: a stale marker still escapes" \
+  "--scope" "$(cat "$COMMON_SCOPE_LOG")"
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+saved_systemd_dir="$SYSUP_SYSTEMD_RUN_DIR"
+SYSUP_SYSTEMD_RUN_DIR="$(_tmpdir)/absent"
+_common_main --cron
+SYSUP_SYSTEMD_RUN_DIR="$saved_systemd_dir"
+_assert_eq "common cron scope: without systemd the run stays in place" \
+  "" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_eq "common cron scope: without systemd the run still succeeds" \
+  "0" "$COMMON_STATUS"
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+COMMON_IS_ROOT=0
+_common_main --cron
+_assert_eq "common cron scope: non-root never starts a unit" \
+  "" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_eq "common cron scope: non-root still exits 2" \
+  "2" "$COMMON_STATUS"
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+: >"$SYSUP_SHUTDOWN_SCHEDULED_FILE"
+_common_main --cron
+_assert_eq "common cron scope: a scheduled shutdown starts no unit" \
+  "" "$(cat "$COMMON_SCOPE_LOG")"
+_assert_eq "common cron scope: a scheduled shutdown still skips" \
+  "0" "$COMMON_STATUS"
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+_common_main --cron --help
+_assert_eq "common cron scope: --help starts no unit" \
+  "" "$(cat "$COMMON_SCOPE_LOG")"
+
+_cron_reset
+: >"$COMMON_BACKEND_LOG"
+COMMON_SCOPE_FAIL=1
+_common_main --cron
+COMMON_SCOPE_FAIL=0
+_assert_eq "common cron scope: a failed probe runs in place" \
+  "0" "$COMMON_STATUS"
+_assert_eq "common cron scope: a failed probe runs no backend twice" \
+  "" "$(cat "$COMMON_BACKEND_LOG")"
+
+_cron_reset
+: >"$COMMON_SCOPE_LOG"
+: >"$COMMON_BACKEND_LOG"
+COMMON_SCOPE_FAIL_EXPAND=1
+_common_main --cron
+COMMON_SCOPE_FAIL_EXPAND=0
+_assert_eq "common cron scope: old systemd without the flag still escapes" \
+  "--cron" "$(cat "$COMMON_BACKEND_LOG")"
+_assert_eq "common cron scope: old systemd run succeeds" \
+  "0" "$COMMON_STATUS"
+
+_SYSUP_BACKEND_PATH="$saved_backend_path"
+unset SYSUP_CRON_SCOPE
+rm -f "$COMMON_MOCK_BIN/systemd-run" "$COMMON_MOCK_BIN/unshare"
+# shellcheck disable=SC2034 # read by the sourced common.sh under test.
+SYSUP_CGROUP_FILE=/proc/self/cgroup
+
 echo ""
 echo "=== common: follow-up steps decide the exit status ==="
 

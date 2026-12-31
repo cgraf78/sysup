@@ -95,7 +95,11 @@ prints:
 30 1 * * * SYSUP_ARCH_USER=aurbuild sysup --cron --exclude=linux,linux-headers
 ```
 
-It exits 2 unless run as root, before anything else happens. It skips the run
+It exits 2 unless run as root, before anything else happens. When systemd is
+running, it first re-execs itself in its own systemd scope, outside the cron
+daemon's unit: an upgrade that restarts cron itself (a glibc upgrade's
+needrestart pass, say) then cannot tear down the run's cgroup or the private
+`/tmp` its snapshots live in. It skips the run
 with one line and exit status 0 while a shutdown is scheduled
 (`/run/systemd/shutdown/scheduled`), and with one line and exit status 75 when
 another `--cron` run holds `/run/sysup/cron.lock`. That lock is best effort:
