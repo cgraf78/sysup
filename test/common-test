@@ -1071,13 +1071,17 @@ _assert_eq "common cron: --cron after -- is a package-manager argument" \
 
 # The scope re-exec: a fake systemd-run records its arguments, publishes
 # the unit in a cgroup fixture the way the manager would, and execs the
-# command; a fake unshare just execs, so the mount-namespace wrapper runs
-# against this host's real mountinfo. The fake backend records what the
+# command; a fake unshare just execs and a fake umount only logs, with
+# mountinfo from a fixture, so no case touches the host's mounts. The
+# fake backend records what the
 # re-execed run saw and exits with a chosen status.
 COMMON_SCOPE_LOG="$(_tmpdir)/scope.log"
 COMMON_BACKEND_LOG="$(_tmpdir)/backend.log"
 COMMON_CGROUP_FILE="$(_tmpdir)/cgroup"
+COMMON_MOUNTINFO_FILE="$(_tmpdir)/mountinfo"
+COMMON_UMOUNT_LOG="$(_tmpdir)/umount.log"
 export COMMON_SCOPE_LOG COMMON_BACKEND_LOG COMMON_CGROUP_FILE
+export COMMON_MOUNTINFO_FILE COMMON_UMOUNT_LOG COMMON_UNSHARE_FAIL=0
 export COMMON_BACKEND_STATUS=0
 export COMMON_SCOPE_FAIL=0 COMMON_SCOPE_FAIL_EXPAND=0
 cat >"$COMMON_MOCK_BIN/systemd-run" <<'EOF'
@@ -1100,13 +1104,19 @@ exec "$@"
 EOF
 cat >"$COMMON_MOCK_BIN/unshare" <<'EOF'
 #!/usr/bin/env bash
+((COMMON_UNSHARE_FAIL == 0)) || exit 1
 while [[ "${1:-}" == --* ]]; do
   [[ "$1" != --propagation ]] || shift
   shift
 done
 exec "$@"
 EOF
-chmod +x "$COMMON_MOCK_BIN/systemd-run" "$COMMON_MOCK_BIN/unshare"
+cat >"$COMMON_MOCK_BIN/umount" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$COMMON_UMOUNT_LOG"
+EOF
+chmod +x "$COMMON_MOCK_BIN/systemd-run" "$COMMON_MOCK_BIN/unshare" \
+  "$COMMON_MOCK_BIN/umount"
 COMMON_FAKE_LIB="$(_tmpdir)/lib"
 mkdir -p "$COMMON_FAKE_LIB"
 cat >"$COMMON_FAKE_LIB/fakeup" <<'EOF'
@@ -1122,6 +1132,8 @@ saved_backend_path="$_SYSUP_BACKEND_PATH"
 # shellcheck disable=SC2034 # read by the sourced common.sh under test.
 _SYSUP_BACKEND_PATH="$COMMON_FAKE_LIB/fakeup"
 SYSUP_CGROUP_FILE="$COMMON_CGROUP_FILE"
+export SYSUP_MOUNTINFO_FILE="$COMMON_MOUNTINFO_FILE"
+: >"$COMMON_MOUNTINFO_FILE"
 unset SYSUP_CRON_SCOPE
 
 _cron_reset
@@ -1153,8 +1165,8 @@ COMMON_BACKEND_STATUS=0
 
 _cron_reset
 : >"$COMMON_SCOPE_LOG"
-printf '0::/system.slice/sysup-cron-1.scope\n' >"$COMMON_CGROUP_FILE"
-SYSUP_CRON_SCOPE=sysup-cron-1.scope _common_main --cron
+printf '0::/system.slice/sysup-cron-1-2.scope\n' >"$COMMON_CGROUP_FILE"
+SYSUP_CRON_SCOPE=sysup-cron-1-2.scope _common_main --cron
 _assert_eq "common cron scope: a valid marker does not re-exec" \
   "" "$(cat "$COMMON_SCOPE_LOG")"
 _assert_eq "common cron scope: the escaped run proceeds in place" \
@@ -1224,11 +1236,36 @@ _assert_eq "common cron scope: old systemd without the flag still escapes" \
 _assert_eq "common cron scope: old systemd run succeeds" \
   "0" "$COMMON_STATUS"
 
+_cron_reset
+: >"$COMMON_BACKEND_LOG"
+: >"$COMMON_UMOUNT_LOG"
+printf '36 25 0:32 /systemd-private-test/tmp /tmp rw - tmpfs tmpfs rw\n' \
+  >"$COMMON_MOUNTINFO_FILE"
+_common_main --cron
+_assert_contains "common cron scope: a private /tmp is unmounted in the scope" \
+  "-- /tmp" "$(cat "$COMMON_UMOUNT_LOG")"
+_assert_eq "common cron scope: the private-tmp run reaches the backend" \
+  "--cron" "$(cat "$COMMON_BACKEND_LOG")"
+
+_cron_reset
+: >"$COMMON_BACKEND_LOG"
+COMMON_UNSHARE_FAIL=1
+_common_main --cron
+COMMON_UNSHARE_FAIL=0
+: >"$COMMON_MOUNTINFO_FILE"
+_assert_eq "common cron scope: a refused mount namespace runs in place" \
+  "0" "$COMMON_STATUS"
+_assert_eq "common cron scope: a refused namespace runs no backend twice" \
+  "" "$(cat "$COMMON_BACKEND_LOG")"
+
 _SYSUP_BACKEND_PATH="$saved_backend_path"
 unset SYSUP_CRON_SCOPE
-rm -f "$COMMON_MOCK_BIN/systemd-run" "$COMMON_MOCK_BIN/unshare"
+rm -f "$COMMON_MOCK_BIN/systemd-run" "$COMMON_MOCK_BIN/unshare" \
+  "$COMMON_MOCK_BIN/umount"
 # shellcheck disable=SC2034 # read by the sourced common.sh under test.
 SYSUP_CGROUP_FILE=/proc/self/cgroup
+# shellcheck disable=SC2034 # read by the sourced common.sh under test.
+SYSUP_MOUNTINFO_FILE=/proc/self/mountinfo
 
 echo ""
 echo "=== common: follow-up steps decide the exit status ==="
